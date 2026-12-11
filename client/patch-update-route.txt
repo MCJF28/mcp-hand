@@ -1,0 +1,28 @@
+// >>> mcp-hand-local-patch:update-route
+  if (p === "/api/update/apply" && req.method === "POST") {
+    const info = updateInfo();
+    if (!info.update_available) return sendJson(res, 200, { ok: false, reason: "already_latest", version: VERSION });
+    if (updateApplying) return sendJson(res, 200, { ok: false, reason: "busy" });
+    updateApplying = true;
+    let replied = false;
+    const reply = (obj) => { if (replied) return; replied = true; try { sendJson(res, 200, obj); } catch {} };
+    try {
+      const child = spawn(process.execPath, [path.join(ROOT_DIR, "updater.mjs")], { cwd: ROOT_DIR, stdio: "ignore" });
+      child.on("close", (code) => {
+        if (code === 10) {
+          reply({ ok: true, updated: true, version: readRemoteVersion() || info.latest_version, restarting: true });
+          setTimeout(() => restartSelf(), 500);
+        } else {
+          updateApplying = false;
+          reply({ ok: false, reason: code === 0 ? "no_change" : "updater_failed", code });
+        }
+      });
+      child.on("error", (e) => { updateApplying = false; reply({ ok: false, reason: e.message }); });
+      setTimeout(() => { if (!replied) { updateApplying = false; reply({ ok: false, reason: "timeout" }); } }, 90000);
+    } catch (e) {
+      updateApplying = false;
+      return sendJson(res, 500, { ok: false, reason: e.message });
+    }
+    return;
+  }
+  // <<< mcp-hand-local-patch:update-route

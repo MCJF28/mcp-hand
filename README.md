@@ -18,7 +18,7 @@
   - **Google AI Studio 双模型**：默认由 `gemini-decision-1` + `gemini-3.5-flash-lite` 并行联合裁决（可在设置中关闭 Decision 模型仅跑单模型）。
   - **OpenAI 兼容接口（BYOK）**：支持 OpenAI、DeepSeek、OpenRouter、Ollama 或任意中转站（自定义 Base URL / API Key / Model）。
   - **本地直连隐私保护**：自备 API Key 仅保存在本机 `hand.config.json`，审核请求从本机直接发出，报错或超时自动安全降级为人工审批。
-- **完整 23 个 MCP 工具 + 本地指挥中心**
+- **完整 24 个 MCP 工具 + 本地指挥中心**
   - 内置独立本地 Web 控制台（默认 `http://127.0.0.1:8899`，自动弹出浏览器），支持工作区权限管理（`rw`/`ro`）、安全档位切换（`strict`/`balanced`/`relaxed`）、待审批卡片与 A 区提问卡、后台长任务监控以及进度/任务清单本地持久化。
 
 ## 目录结构
@@ -60,7 +60,7 @@ mcp-hand/
 ### 4. 绑定到 MCP 客户端
 在控制台顶部复制你的专属 MCP 地址并粘贴到支持远程 Streamable HTTP / SSE MCP 的客户端（如 Gemini、Claude、Cursor 等）中即可开始使用；若需轮换凭证，可在设置中一键重置 Token。
 
-## 内置 23 个 MCP 工具一览
+## 内置 24 个 MCP 工具一览
 
 - **文件与搜索（7）**：`fs_list`、`fs_read`、`fs_write`、`fs_edit`、`fs_delete`、`fs_image`、`ws_grep`
 - **终端与后台任务（3）**：`sh_run`（支持后台模式）、`sh_job_list`、`sh_job_output`

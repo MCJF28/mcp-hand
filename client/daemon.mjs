@@ -21,7 +21,50 @@ import { runAiReview } from "./review-engine.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(HERE, "..");
-const VERSION = "1.0.0";
+const VERSION = "1.0.11";
+// >>> mcp-hand-local-patch:update-guard
+const UPDATE_STATE_FILE = path.join(ROOT_DIR, ".update-state.json");
+function readUpdateState() {
+  try { return JSON.parse(fs.readFileSync(UPDATE_STATE_FILE, "utf8")); } catch { return {}; }
+}
+function readRemoteVersion() { return String(readUpdateState().remoteVersion || ""); }
+function vcmp(a, b) {
+  const x = String(a || "").split(".").map((n) => parseInt(n, 10) || 0);
+  const y = String(b || "").split(".").map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(x.length, y.length); i++) { const d = (x[i] || 0) - (y[i] || 0); if (d) return d > 0 ? 1 : -1; }
+  return 0;
+}
+function latestChangelog(latest) {
+  const entries = Array.isArray(readUpdateState().changelog) ? readUpdateState().changelog : [];
+  const hit = entries.find((e) => e && String(e.version) === String(latest));
+  if (hit && Array.isArray(hit.notes) && hit.notes.length) return hit.notes.slice(0, 12).map(String);
+  return [];
+}
+function updateInfo() {
+  const latest = readRemoteVersion();
+  const notes = latestChangelog(latest);
+  const avail = !!(latest && vcmp(latest, VERSION) > 0);
+  return {
+    latest_version: latest,
+    update_available: avail,
+    latest_changelog: notes,
+    update_reason: avail
+      ? `${notes.length ? "本次更新包含：" + notes.join("；") + "。" : ""}请提示用户有新版本（${VERSION} → ${latest}），把更新原因说清楚，并询问是否更新；用户可以拒绝，不要自行执行更新。`
+      : `本机已是最新（${VERSION}）。`
+  };
+}
+let updateApplying = false;
+function restartSelf() {
+  try { uiServer.close(); } catch {}
+  try {
+    const child = spawn(process.execPath, [process.argv[1], ...process.argv.slice(2)], {
+      cwd: process.cwd(), detached: true, stdio: "ignore", env: process.env
+    });
+    child.unref();
+  } catch {}
+  setTimeout(() => { try { process.exit(0); } catch {} }, 400);
+}
+// <<< mcp-hand-local-patch:update-guard
 const CFG_FILE = path.join(ROOT_DIR, "hand.config.json");
 const HAND_DIR = path.join(ROOT_DIR, ".hand");
 const AUDIT_DIR = path.join(HAND_DIR, "audit");
@@ -395,6 +438,7 @@ async function handleTool(tool, args = {}) {
         ok: true,
         result: {
           version: VERSION,
+          ...updateInfo(),
           host: os.hostname(),
           platform: `${process.platform} ${os.release()}`,
           roots: getRoots(),
@@ -412,6 +456,7 @@ async function handleTool(tool, args = {}) {
         ok: true,
         result: {
           version: VERSION,
+          ...updateInfo(),
           connected: wsConnected,
           pending: [...pendingActions.values()].filter((a) => a.status === "pending").map(({ id, tool: t, command, path: p, reason }) => ({ id, tool: t, command, path: p, reason })),
           todos,
@@ -419,6 +464,63 @@ async function handleTool(tool, args = {}) {
         }
       };
     }
+
+// >>> mcp-hand-local-patch:update-tool
+    if (tool === "hand_update") {
+      // 先跑一次 --check 刷新远端版本（.update-state.json 平时只在启动时更新，长跑进程会陈旧）
+      await new Promise((resolve) => {
+        let done = false;
+        const fin = () => { if (!done) { done = true; resolve(); } };
+        try {
+          const c = spawn(process.execPath, [path.join(ROOT_DIR, "updater.mjs"), "--check", "--quiet"], { cwd: ROOT_DIR, stdio: "ignore" });
+          c.on("close", fin);
+          c.on("error", fin);
+        } catch { fin(); }
+        setTimeout(fin, 15000);
+      });
+      const info = updateInfo();
+      if (!info.update_available) {
+        return { ok: true, result: { updated: false, version: VERSION, latest_version: info.latest_version, update_available: false, message: `当前 ${VERSION} 已是最新，无需更新。` } };
+      }
+      if (args.confirm !== true) {
+        return {
+          ok: true,
+          result: {
+            updated: false,
+            needs_user_confirm: true,
+            from: VERSION,
+            to: info.latest_version,
+            latest_changelog: info.latest_changelog,
+            message: `发现新版本 ${info.latest_version}（当前 ${VERSION}）。请先把更新内容告诉用户并征得同意，用户同意后再用 hand_update(confirm=true) 执行；用户拒绝就不要更新。`
+          }
+        };
+      }
+      if (updateApplying) return { ok: true, result: { updated: false, busy: true, message: "已有一次更新正在进行，请稍后用 hand_status 复查版本。" } };
+      updateApplying = true;
+      const target = info.latest_version || VERSION;
+      try {
+        const child = spawn(process.execPath, [path.join(ROOT_DIR, "updater.mjs")], { cwd: ROOT_DIR, stdio: "ignore" });
+        child.on("close", (code) => {
+          if (code === 10) { setTimeout(() => restartSelf(), 400); }
+          else { updateApplying = false; }
+        });
+        child.on("error", () => { updateApplying = false; });
+        audit({ tool, event: "update_start", from: VERSION, to: target });
+      } catch (e) {
+        updateApplying = false;
+        return { ok: false, error: "spawn_failed", message: String(e && e.message || e) };
+      }
+      return {
+        ok: true,
+        result: {
+          started: true,
+          from: VERSION,
+          to: target,
+          message: "更新已在后台开始，daemon 完成后会自动重启重连（约 20~40 秒）。之后用 hand_status 复查 version 是否已变成新版本。"
+        }
+      };
+    }
+    // <<< mcp-hand-local-patch:update-tool
 
     if (tool === "hand_confirm") {
       const a = pendingActions.get(String(args.action_id || ""));
@@ -863,7 +965,7 @@ function connectRelay() {
       console.log(`[gemini-hand-open] 已连接中继：${base} (deviceId=${CFG.deviceId})`);
       pingTimer = setInterval(() => {
         if (ws.readyState === 1) ws.send(JSON.stringify({ type: "ping" }));
-      }, 25000);
+      }, 90000); // mcp-hand-local-patch:ping-gap
     });
 
     ws.addEventListener("message", async (ev) => {
@@ -971,6 +1073,35 @@ const uiServer = http.createServer(async (req, res) => {
     const parent = path.dirname(abs);
     return sendJson(res, 200, { ok: true, path: abs, parent: parent === abs ? "" : parent, dirs: entries, sep: path.sep });
   }
+
+// >>> mcp-hand-local-patch:update-route
+  if (p === "/api/update/apply" && req.method === "POST") {
+    const info = updateInfo();
+    if (!info.update_available) return sendJson(res, 200, { ok: false, reason: "already_latest", version: VERSION });
+    if (updateApplying) return sendJson(res, 200, { ok: false, reason: "busy" });
+    updateApplying = true;
+    let replied = false;
+    const reply = (obj) => { if (replied) return; replied = true; try { sendJson(res, 200, obj); } catch {} };
+    try {
+      const child = spawn(process.execPath, [path.join(ROOT_DIR, "updater.mjs")], { cwd: ROOT_DIR, stdio: "ignore" });
+      child.on("close", (code) => {
+        if (code === 10) {
+          reply({ ok: true, updated: true, version: readRemoteVersion() || info.latest_version, restarting: true });
+          setTimeout(() => restartSelf(), 500);
+        } else {
+          updateApplying = false;
+          reply({ ok: false, reason: code === 0 ? "no_change" : "updater_failed", code });
+        }
+      });
+      child.on("error", (e) => { updateApplying = false; reply({ ok: false, reason: e.message }); });
+      setTimeout(() => { if (!replied) { updateApplying = false; reply({ ok: false, reason: "timeout" }); } }, 90000);
+    } catch (e) {
+      updateApplying = false;
+      return sendJson(res, 500, { ok: false, reason: e.message });
+    }
+    return;
+  }
+  // <<< mcp-hand-local-patch:update-route
 
   if (p === "/api/state" && req.method === "GET") {
     return sendJson(res, 200, {
