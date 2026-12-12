@@ -21,7 +21,10 @@ import { runAiReview } from "./review-engine.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(HERE, "..");
-const VERSION = "1.0.11";
+const VERSION = (() => {
+  try { return String(JSON.parse(fs.readFileSync(path.join(ROOT_DIR, "package.json"), "utf8")).version || "1.0.13"); }
+  catch { return "1.0.13"; }
+})();
 // >>> mcp-hand-local-patch:update-guard
 const UPDATE_STATE_FILE = path.join(ROOT_DIR, ".update-state.json");
 function readUpdateState() {
@@ -55,14 +58,23 @@ function updateInfo() {
 }
 let updateApplying = false;
 function restartSelf() {
+  try { if (wsClient) { wsClient.close(); wsClient = null; } } catch {}
+  try { uiServer.closeAllConnections?.(); } catch {}
   try { uiServer.close(); } catch {}
-  try {
-    const child = spawn(process.execPath, [process.argv[1], ...process.argv.slice(2)], {
-      cwd: process.cwd(), detached: true, stdio: "ignore", env: process.env
-    });
-    child.unref();
-  } catch {}
-  setTimeout(() => { try { process.exit(0); } catch {} }, 400);
+  const spawnNext = () => {
+    try {
+      const child = spawn(process.execPath, [process.argv[1], ...process.argv.slice(2)], {
+        cwd: process.cwd(),
+        detached: true,
+        stdio: "ignore",
+        windowsHide: true,
+        env: { ...process.env, MCP_HAND_RESTART_WAIT: "800" }
+      });
+      child.unref();
+    } catch {}
+    setTimeout(() => { try { process.exit(0); } catch {} }, 250);
+  };
+  setTimeout(spawnNext, 150);
 }
 // <<< mcp-hand-local-patch:update-guard
 const CFG_FILE = path.join(ROOT_DIR, "hand.config.json");
@@ -1832,21 +1844,20 @@ function killPortOwner(port) {
   return pids.size > 0;
 }
 
-let retriedBind = false;
+let bindRetries = 0;
 uiServer.on("error", async (err) => {
-  if (err.code === "EADDRINUSE" && !retriedBind) {
-    retriedBind = true;
-    if (killPortOwner(uiPort)) {
-      await new Promise((r) => setTimeout(r, 900));
-      uiServer.listen(uiPort, "127.0.0.1");
-      return;
-    }
+  if (err.code === "EADDRINUSE" && bindRetries < 6) {
+    bindRetries++;
+    if (bindRetries === 1) killPortOwner(uiPort);
+    await new Promise((r) => setTimeout(r, 600));
+    uiServer.listen(uiPort, "127.0.0.1");
+    return;
   }
   console.error(`[gemini-hand-open] 本地控制台端口 ${uiPort} 启动失败：${err.message}`);
   process.exit(1);
 });
 
-uiServer.listen(uiPort, "127.0.0.1", () => {
+const startListen = () => uiServer.listen(uiPort, "127.0.0.1", () => {
   const localUrl = `http://127.0.0.1:${uiPort}`;
   console.log(`\n=======================================================`);
   console.log(`  mcp-hand v${VERSION} 已启动！`);
@@ -1864,3 +1875,6 @@ uiServer.listen(uiPort, "127.0.0.1", () => {
   }
   connectRelay();
 });
+const restartWait = Math.min(Math.max(Number(process.env.MCP_HAND_RESTART_WAIT) || 0, 0), 3000);
+if (restartWait > 0) setTimeout(startListen, restartWait);
+else startListen();
