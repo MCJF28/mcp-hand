@@ -17,8 +17,9 @@ import { fileURLToPath } from "node:url";
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const REPO = "MCJF28/mcp-hand";
 const BRANCH = "main";
+const CUSTOM_MIRROR = String(process.env.HAND_UPDATE_MIRROR || "").trim().replace(/\/+$/, "");
 const RAW_BASES = [
-  `https://gh-proxy.com/https://raw.githubusercontent.com/${REPO}/${BRANCH}/`,
+  ...(CUSTOM_MIRROR ? [`${CUSTOM_MIRROR}/`] : []),
   `https://raw.githubusercontent.com/${REPO}/${BRANCH}/`,
   `https://cdn.jsdelivr.net/gh/${REPO}@${BRANCH}/`
 ];
@@ -34,6 +35,8 @@ const FILES = [
   "client/reviewer.mjs",
   "client/ui.html",
   "worker/worker.mjs",
+  "worker/oauth.mjs",
+  "worker/admin.mjs",
   "worker/wrangler.toml"
 ];
 const STATE = path.join(ROOT, ".update-state.json");

@@ -463,7 +463,7 @@ function snapshotFile(filePath) {
 
 // ---------------- 命令白名单与执行 ----------------
 
-const SAFE_CMD_RE = /^(node\s+--check|node\s+-v|node\s+--version|npm\s+-v|npm\s+test|git\s+(status|log|diff|branch)|ls|dir|pwd|whoami|echo)\b/i;
+const SAFE_CMD_RE = /^(node\s+--check|node\s+-v|node\s+--version|npm\s+-v|git\s+(status|log|diff|branch)|ls|dir|pwd|whoami|echo)\b/i;
 const DANGEROUS_TOKENS = /[|&`<>;\r\n]|\$\(|rm\s+-rf|del\s+\/s|format\s+|shutdown|reg\s+(add|delete)/i;
 
 function isAutoSafeCommand(cmd) {
@@ -628,27 +628,57 @@ async function handleTool(tool, args = {}) {
         };
       }
       if (updateApplying) return { ok: true, result: { updated: false, busy: true, message: "已有一次更新正在进行，请稍后用 hand_status 复查版本。" } };
-      updateApplying = true;
       const target = info.latest_version || VERSION;
-      try {
-        const child = spawn(process.execPath, [path.join(ROOT_DIR, "updater.mjs")], { cwd: ROOT_DIR, stdio: "ignore" });
-        child.on("close", (code) => {
-          if (code === 10) { setTimeout(() => restartSelf(), 400); }
-          else { updateApplying = false; }
-        });
-        child.on("error", () => { updateApplying = false; });
-        audit({ tool, event: "update_start", from: VERSION, to: target });
-      } catch (e) {
-        updateApplying = false;
-        return { ok: false, error: "spawn_failed", message: String(e && e.message || e) };
-      }
+      const id = `a${++actionSeq}`;
+      const execUpdate = async () => {
+        if (updateApplying) return { updated: false, busy: true, message: "已有一次更新正在进行" };
+        updateApplying = true;
+        try {
+          const child = spawn(process.execPath, [path.join(ROOT_DIR, "updater.mjs")], { cwd: ROOT_DIR, stdio: "ignore", windowsHide: true });
+          child.on("close", (code) => {
+            if (code === 10) { setTimeout(() => restartSelf(), 400); }
+            else { updateApplying = false; }
+          });
+          child.on("error", () => { updateApplying = false; });
+          audit({ tool, event: "update_start", from: VERSION, to: target });
+          return {
+            started: true,
+            from: VERSION,
+            to: target,
+            message: "已批准并开始后台更新，daemon 完成后会自动重启重连（约 20~40 秒）。"
+          };
+        } catch (e) {
+          updateApplying = false;
+          throw e;
+        }
+      };
+      pendingActions.set(id, {
+        id,
+        kind: "command",
+        tool,
+        title: `自更新客户端：v${VERSION} → v${target}`,
+        detail: `操作：从 GitHub 官方源拉取最新代码并重启 mcp-hand\n当前版本：${VERSION}\n目标版本：${target}\n说明：客户端自更新不可自动放行，必须由本机用户手动确认。`,
+        command: `hand_update ${VERSION} -> ${target}`,
+        path: ROOT_DIR,
+        cwd: ROOT_DIR,
+        reason: `用户请求将 mcp-hand 从 ${VERSION} 更新至 ${target}`,
+        createdAt: Date.now(),
+        status: "pending",
+        result: null,
+        exec: execUpdate,
+        danger: { level: "high", label: "客户端代码自更新" },
+        confirmRequired: false,
+        review: { status: "manual", risk: "high", summary: "客户端自更新需要本机人工点击确认（不可自动放行）", reason: "自更新会覆盖本机程序文件并重启服务，强制要求人工点击批准。" }
+      });
+      audit({ tool, event: "update_pending_approval", action: id, from: VERSION, to: target });
       return {
         ok: true,
         result: {
-          started: true,
+          needs_confirmation: true,
+          action_id: id,
           from: VERSION,
           to: target,
-          message: "更新已在后台开始，daemon 完成后会自动重启重连（约 20~40 秒）。之后用 hand_status 复查 version 是否已变成新版本。"
+          message: `已将自更新请求（${VERSION} → ${target}）提交到本机控制台等待人工点击确认，请调用 hand_confirm("${id}") 轮询等待用户批准。`
         }
       };
     }

@@ -16,7 +16,7 @@
 import { ACCESS_SECONDS, handleOAuth, mcpResourcePath, OAuthRecords, randomHex, resourceMetadataUrl, sha256Hex } from "./oauth.mjs";
 import { buildAdminDashboardPage, buildAdminLoginPage, buildLandingPage, handleAdminDoRequest } from "./admin.mjs";
 
-const VERSION = "1.0.11";
+const VERSION = "1.0.14";
 const PROTOCOL = "2025-11-25";
 const SERVER_NAME = "mcp-hand";
 const INSTRUCTIONS = "mcp-hand 提供本机工作区文件、Git 与受控终端能力。首次操作前请先调用 ws_info 查看允许的工作区路径与安全策略；遇到 needs_confirmation 时不要在第一次返回时就停下来，应每 5 秒调用 hand_confirm(action_id) 轮询，累计约 30 秒；30 秒仍未通过就怀疑这条指令在人工看来属于危险操作，改用更小粒度、意图更清晰的写法（绝对路径、一次一件事、删除走回收站、拆步骤），并在 reason 里写清影响范围；仍无结果再停下来向用户说明在等哪一步，不要空转、不要换命令绕过审批。\n\n【版本自检】本次会话第一次调用 ws_info 或 hand_status 时，务必读取返回中的 version、latest_version、update_available、latest_changelog、update_reason 这几个字段。若 update_available 为 true，说明本机版本落后于最新版本，你必须在回复里明确告知用户“当前版本 x，最新版本 y”，并用 latest_changelog（或 update_reason）讲清楚这次更新改了什么、为什么值得更新，然后询问是否需要更新；只报版本号不说原因是不合格的。用户可以选择不更新，不要代替用户决定，也不要擅自执行更新。若 update_available 为 false，则只需记住当前已是最新，不必打扰用户。\n\n【更新执行】用户同意更新后，调用 hand_update(confirm=true) 执行；它会在后台运行更新脚本，daemon 随后自动重启重连。调用后等约 20~40 秒用 hand_status 复查 version，确认已变成新版本再回复用户。用户拒绝更新时不要调用该工具，也不要假装已经更新。";
