@@ -1184,7 +1184,7 @@ const uiServer = http.createServer(async (req, res) => {
   }
   const url = new URL(req.url, "http://127.0.0.1");
   const p = url.pathname;
-  if (p.startsWith("/api/")) {
+  if (p.startsWith("/api/") || p === "/decide") {
     const origin = String(req.headers.origin || "").trim().toLowerCase();
     if (origin && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(origin)) {
       return sendJson(res, 403, { ok: false, error: "forbidden_origin" });
@@ -1347,7 +1347,7 @@ const uiServer = http.createServer(async (req, res) => {
           const pw = body.remoteUi.password;
           if (pw.length < 6) throw new Error("远程访问密码至少需要 6 位字符");
           salt = crypto.randomBytes(16).toString("hex");
-          passwordHash = sha256(`${salt}:${pw}`);
+          passwordHash = `pbkdf2$100000$${crypto.pbkdf2Sync(pw, salt, 100000, 32, "sha256").toString("hex")}`;
         }
         const enabled = typeof body.remoteUi.enabled === "boolean" ? body.remoteUi.enabled : Boolean(cur.enabled);
         if (enabled && !passwordHash && !String(next.username || "").trim()) {

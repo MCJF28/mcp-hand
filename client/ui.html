@@ -4702,6 +4702,26 @@ void main() {
   </section>
 </main>
 
+<!-- 免费审核通道隐私与合规警告弹窗 -->
+<div class="modal-backdrop" id="freeChannelWarnModal" role="dialog" aria-modal="true" aria-labelledby="freeWarnTitle" style="z-index:1200">
+  <div class="promo-box" style="border-color:rgba(217,119,6,0.38)">
+    <div class="promo-eyebrow" style="background:rgba(220,38,38,0.10);color:#b91c1c;border:1px solid rgba(220,38,38,0.22)">隐私与合规警告</div>
+    <div class="promo-title" id="freeWarnTitle">免费审核通道免责声明</div>
+    <div style="background:#fef2f2;border:1px solid rgba(220,38,38,0.24);border-radius:12px;padding:12px 14px;color:#991b1b;font-size:13.5px;font-weight:700;line-height:1.65">
+      数据将会经过第三方处理，不对隐私做任何保证，严禁将其用于反动、色情等违法用途。
+    </div>
+    <ul class="promo-list">
+      <li>使用免费审核通道时，待审命令、目标路径、工作目录与执行理由将经中继转发至第三方模型接口（Google / Intern / Qwen）进行安全裁决</li>
+      <li>若涉及敏感源码、密钥或个人隐私，请切换为自有 API Key 或关闭 AI 自动审核改为纯人工审批</li>
+      <li>请严格遵守法律法规，严禁将本通道用于反动、色情、暴力或其他任何违法违规用途</li>
+    </ul>
+    <div class="promo-foot">
+      <button class="btn" type="button" id="btnFreeWarnSwitch">改用自有 Key / 关闭</button>
+      <button class="btn primary" type="button" id="btnFreeWarnAccept">我已知晓并同意使用</button>
+    </div>
+  </div>
+</div>
+
 <!-- 公网远程控制台新功能推荐弹窗 -->
 <div class="modal-backdrop" id="remotePromoModal" role="dialog" aria-modal="true" aria-labelledby="remotePromoTitle">
   <div class="promo-box">
@@ -4919,6 +4939,9 @@ void main() {
         <div class="item" id="freeQwenBox" style="display:none;background:#f0fdf4;border-color:rgba(21,128,61,0.22)">
           <strong style="color:var(--ok)">正在使用最优免费审核渠道</strong>
           <div class="muted" style="margin-top:4px">无需填写 API Key，审核请求按顺位自动切换：① Google 双模型（gemini-decision-1 + gemini-3.5-flash-lite 联合裁决，单请求 5 秒无响应自动换备用模型）→ ② Intern 决策通道（intern-s2 决策小模型 + Atria-Dawn 大模型，两边各出一份决策 JSON，按风险值取更严的一方）→ ③ 千问兜底。单 IP 每日限制 500 次，超限自动回退人工审批。</div>
+          <div style="margin-top:8px;padding:8px 10px;border-radius:8px;background:#fef2f2;border:1px solid rgba(220,38,38,0.22);color:#991b1b;font-size:12px;font-weight:600;line-height:1.5">
+            ⚠️ 提示：使用免费通道时，数据将会经过第三方处理，不对隐私做任何保证，严禁将其用于反动、色情等违法用途。
+          </div>
         </div>
 
         <!-- Google AI Studio 双模型开关 -->
@@ -5357,7 +5380,12 @@ const PROVIDER_OPTS = [
 const csCardTier = createCustomSelect($('csCardTier'), TIER_OPTS, 'balanced', v => setTier(v));
 const csModalTier = createCustomSelect($('csModalTier'), TIER_OPTS, 'balanced', null);
 const csRootMode = createCustomSelect($('csRootMode'), ROOT_MODE_OPTS, 'rw', null);
-const csProvider = createCustomSelect($('csProvider'), PROVIDER_OPTS, '', () => syncProviderUI());
+const csProvider = createCustomSelect($('csProvider'), PROVIDER_OPTS, '', (val) => {
+  syncProviderUI();
+  if (val === 'free_qwen' && window.__showFreeChannelWarn) {
+    window.__showFreeChannelWarn({ fromSettings: true });
+  }
+});
 
 function showBetaOut(id, obj) {
   const el = $(id);
@@ -5891,6 +5919,10 @@ $('btnSaveReview').addEventListener('click', async () => {
   if ($('revEnabled').checked && !provider) {
     return toast('请先选择 AI 提供商');
   }
+  if ($('revEnabled').checked && provider === 'free_qwen' && window.__confirmFreeChannelWarn) {
+    const ok = await window.__confirmFreeChannelWarn();
+    if (!ok) return;
+  }
   try {
     await api('/api/config', {
       aiReview: {
@@ -6360,6 +6392,7 @@ syncNotifyBar();
     scheduled = true;
     setTimeout(() => {
       if (hasSeen() || window.__MCP_HAND_REMOTE_BASE__) return;
+      if (document.getElementById('freeChannelWarnModal')?.classList.contains('open')) { scheduled = false; return; }
       if (document.getElementById('onboardModal')?.classList.contains('open')) { scheduled = false; return; }
       if (document.getElementById('settingsModal')?.classList.contains('open')) { scheduled = false; return; }
       if (document.querySelector('.mhub-layer')) { scheduled = false; return; }
@@ -6380,10 +6413,77 @@ syncNotifyBar();
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bindPromo, { once: true });
   else bindPromo();
 })();
+
+(() => {
+  const ACK_KEY = 'mcphand_free_channel_ack_v1';
+  let autoShown = false;
+  let pendingResolver = null;
+  let currentFromSettings = false;
+
+  const hasAcked = () => { try { return localStorage.getItem(ACK_KEY) === '1'; } catch { return false; } };
+  const markAcked = () => { try { localStorage.setItem(ACK_KEY, '1'); } catch {} };
+
+  function closeModal(accepted) {
+    const m = document.getElementById('freeChannelWarnModal');
+    if (m) m.classList.remove('open');
+    const r = pendingResolver;
+    pendingResolver = null;
+    if (r) r(Boolean(accepted));
+  }
+
+  function openFreeWarn({ fromSettings = false, force = false } = {}) {
+    if (!force && hasAcked()) return Promise.resolve(true);
+    const m = document.getElementById('freeChannelWarnModal');
+    if (!m) return Promise.resolve(true);
+    currentFromSettings = Boolean(fromSettings);
+    const swBtn = document.getElementById('btnFreeWarnSwitch');
+    if (swBtn) swBtn.textContent = currentFromSettings ? '取消使用免费通道' : '改用自有 Key / 关闭';
+    m.classList.add('open');
+    return new Promise((resolve) => { pendingResolver = resolve; });
+  }
+
+  window.__showFreeChannelWarn = (opts) => openFreeWarn(opts);
+  window.__confirmFreeChannelWarn = () => openFreeWarn({ fromSettings: true });
+  window.__maybeShowFreeChannelWarn = (cfg) => {
+    if (autoShown || hasAcked()) return;
+    if (!cfg || cfg.setupDone === false) return;
+    const rev = cfg.aiReview || {};
+    if (rev.enabled === false || rev.provider !== 'free_qwen') return;
+    if (document.getElementById('onboardModal')?.classList.contains('open')) return;
+    autoShown = true;
+    setTimeout(() => {
+      if (hasAcked()) return;
+      if (document.getElementById('onboardModal')?.classList.contains('open')) { autoShown = false; return; }
+      openFreeWarn({ fromSettings: false });
+    }, 500);
+  };
+
+  function bindFreeWarn() {
+    const accept = document.getElementById('btnFreeWarnAccept');
+    const sw = document.getElementById('btnFreeWarnSwitch');
+    if (accept) accept.addEventListener('click', () => {
+      markAcked();
+      closeModal(true);
+    });
+    if (sw) sw.addEventListener('click', () => {
+      const fromSettings = currentFromSettings;
+      closeModal(false);
+      if (!fromSettings && typeof openSettings === 'function') {
+        openSettings('review');
+      } else if (fromSettings && typeof csProvider !== 'undefined' && csProvider.getValue() === 'free_qwen') {
+        csProvider.setValue('');
+        if (typeof syncProviderUI === 'function') syncProviderUI();
+      }
+    });
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bindFreeWarn, { once: true });
+  else bindFreeWarn();
+})();
 async function refresh() {
   try {
     const d = await api('/api/state');
     latestConfig = d.config || {};
+    window.__maybeShowFreeChannelWarn?.(latestConfig);
     window.__maybeShowRemotePromo?.(latestConfig);
     latestReviewCfg = d.config?.aiReview || {};
 

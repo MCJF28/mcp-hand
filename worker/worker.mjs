@@ -214,6 +214,38 @@ function validDeviceId(id) {
   return typeof id === "string" && /^[a-zA-Z0-9_-]{8,64}$/.test(id);
 }
 
+const PBKDF2_ITERS = 100000;
+
+async function pbkdf2Hex(password, salt, iterations = PBKDF2_ITERS) {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey("raw", enc.encode(String(password || "")), "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", salt: enc.encode(String(salt || "")), iterations, hash: "SHA-256" },
+    key,
+    256
+  );
+  return [...new Uint8Array(bits)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function hashPassword(password, salt) {
+  const hex = await pbkdf2Hex(password, salt, PBKDF2_ITERS);
+  return `pbkdf2$${PBKDF2_ITERS}$${hex}`;
+}
+
+async function verifyPassword(password, salt, storedHash) {
+  const stored = String(storedHash || "");
+  if (!salt || !stored) return { ok: false, needsUpgrade: false };
+  const m = /^pbkdf2\$(\d{5,6})\$([0-9a-f]{64})$/i.exec(stored);
+  if (m) {
+    const iters = Math.min(Math.max(Number(m[1]) || PBKDF2_ITERS, 10000), PBKDF2_ITERS);
+    const cand = await pbkdf2Hex(password, salt, iters);
+    return { ok: safeEqualHex(cand, m[2].toLowerCase()), needsUpgrade: iters < PBKDF2_ITERS };
+  }
+  const cand = await sha256Hex(`${salt}:${password}`);
+  const ok = safeEqualHex(cand, stored);
+  return { ok, needsUpgrade: ok };
+}
+
 function safeEqualHex(a, b) {
   const s1 = String(a || ""), s2 = String(b || "");
   if (s1.length !== s2.length || !s1.length) return false;
@@ -770,6 +802,8 @@ export class DeviceHub {
     if (p.startsWith("/admin/")) {
       const handled = await handleAdminDoRequest(p, request, this.state, this.oauthRecords, {
         sha256Hex,
+        hashPassword,
+        verifyPassword,
         randomHex,
         safeEqualHex,
         jsonRes,
@@ -925,8 +959,8 @@ export class DeviceHub {
       }
       let passOk = false;
       if (hasCustomPw) {
-        const cand = await sha256Hex(`${this.remoteUiSalt}:${password}`);
-        passOk = safeEqualHex(cand, this.remoteUiHash);
+        const vr = await verifyPassword(password, this.remoteUiSalt, this.remoteUiHash);
+        passOk = vr.ok;
       } else if (hasAccountPw) {
         const authStub = this.env.HUB.get(this.env.HUB.idFromName(`auth:${this.remoteUiUsername}`));
         const vr = await authStub.fetch("https://hub/auth-verify-password", {
@@ -1051,7 +1085,7 @@ export class DeviceHub {
         if (!ok2fa) return jsonRes({ ok: false, error: "2FA 验证码不正确，请核对验证器时间与密钥" }, 400);
       }
       const salt = randomHex(12);
-      const passHash = await sha256Hex(`${salt}:${password}`);
+      const passHash = await hashPassword(password, salt);
       const deviceId = `${username.toLowerCase().slice(0, 20)}-${randomHex(4)}`;
       const agentKey = randomHex(24);
       const mcpToken = randomHex(24);
@@ -1081,9 +1115,12 @@ export class DeviceHub {
       if (!account || !account.salt || !account.passHash || account.deviceId !== deviceId) {
         return jsonRes({ ok: false }, 401);
       }
-      const passHash = await sha256Hex(`${account.salt}:${password}`);
-      const ok = safeEqualHex(passHash, account.passHash);
-      return jsonRes({ ok }, ok ? 200 : 401);
+      const vr = await verifyPassword(password, account.salt, account.passHash);
+      if (vr.ok && vr.needsUpgrade) {
+        account.passHash = await hashPassword(password, account.salt);
+        this.state.storage.put("account", account).catch(() => {});
+      }
+      return jsonRes({ ok: vr.ok }, vr.ok ? 200 : 401);
     }
 
     if (p === "/auth-login") {
@@ -1104,10 +1141,14 @@ export class DeviceHub {
       };
       const account = await this.state.storage.get("account");
       if (!account) { recordFail(); return jsonRes({ ok: false, error: "账号不存在，请先注册" }, 404); }
-      const passHash = await sha256Hex(`${account.salt}:${password}`);
-      if (!safeEqualHex(passHash, account.passHash)) {
+      const vr = await verifyPassword(password, account.salt, account.passHash);
+      if (!vr.ok) {
         recordFail();
         return jsonRes({ ok: false, error: "用户名或密码错误" }, 401);
+      }
+      if (vr.needsUpgrade) {
+        account.passHash = await hashPassword(password, account.salt);
+        this.state.storage.put("account", account).catch(() => {});
       }
       if (account.has2fa && account.totpSecret) {
         if (!totpCode) {
@@ -1137,8 +1178,9 @@ export class DeviceHub {
       const totpCode = String(body.totpCode || "").trim();
       const account = await this.state.storage.get("account");
       if (!account) return jsonRes({ ok: false, error: "账号不存在" }, 404);
-      const passHash = await sha256Hex(`${account.salt}:${password}`);
-      if (passHash !== account.passHash) return jsonRes({ ok: false, error: "密码验证失败" }, 401);
+      const vr = await verifyPassword(password, account.salt, account.passHash);
+      if (!vr.ok) return jsonRes({ ok: false, error: "密码验证失败" }, 401);
+      if (vr.needsUpgrade) account.passHash = await hashPassword(password, account.salt);
       if (!totpSecret || !(await verifyTotp(totpSecret, totpCode))) {
         return jsonRes({ ok: false, error: "2FA 验证码校验失败，请确认密钥已正确添加到验证器" }, 400);
       }
@@ -1153,8 +1195,9 @@ export class DeviceHub {
       const password = String(body.password || "");
       const account = await this.state.storage.get("account");
       if (!account) return jsonRes({ ok: false, error: "账号不存在" }, 404);
-      const passHash = await sha256Hex(`${account.salt}:${password}`);
-      if (passHash !== account.passHash) return jsonRes({ ok: false, error: "密码验证失败" }, 401);
+      const vr = await verifyPassword(password, account.salt, account.passHash);
+      if (!vr.ok) return jsonRes({ ok: false, error: "密码验证失败" }, 401);
+      if (vr.needsUpgrade) account.passHash = await hashPassword(password, account.salt);
       const recoveryCodes = Array.from({ length: 6 }, () => `${randomHex(2)}-${randomHex(2)}-${randomHex(2)}`.toUpperCase());
       account.recoveryHashes = await Promise.all(recoveryCodes.map(c => sha256Hex(`rec:${c.replace(/-/g, "")}`)));
       await this.state.storage.put("account", account);
@@ -1202,7 +1245,7 @@ export class DeviceHub {
       }
       const nextSalt = randomHex(12);
       account.salt = nextSalt;
-      account.passHash = await sha256Hex(`${nextSalt}:${newPassword}`);
+      account.passHash = await hashPassword(newPassword, nextSalt);
       if (reset2fa) {
         account.totpSecret = "";
         account.has2fa = false;
@@ -1235,7 +1278,7 @@ export class DeviceHub {
     if (msg && msg.type === "remote_ui_sync") {
       const enabled = msg.enabled === true;
       const salt = typeof msg.salt === "string" && /^[0-9a-f]{16,64}$/i.test(msg.salt) ? msg.salt : "";
-      const hash = typeof msg.passwordHash === "string" && /^[0-9a-f]{64}$/i.test(msg.passwordHash) ? msg.passwordHash : "";
+      const hash = typeof msg.passwordHash === "string" && /^(?:[0-9a-f]{64}|pbkdf2\$\d{5,6}\$[0-9a-f]{64})$/i.test(msg.passwordHash) ? msg.passwordHash : "";
       const username = typeof msg.username === "string" && /^[a-z0-9_-]{3,32}$/i.test(msg.username.trim()) ? msg.username.trim().toLowerCase() : "";
       const effectiveEnabled = Boolean(enabled && ((salt && hash) || username));
       const changed =

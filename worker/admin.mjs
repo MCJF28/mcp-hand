@@ -563,12 +563,12 @@ export function buildAdminDashboardPage(username, isDefaultPassword) {
 </html>`;
 }
 
-export async function handleAdminDoRequest(p, request, state, oauthRecords, { sha256Hex, randomHex, safeEqualHex, jsonRes, failMap }) {
+export async function handleAdminDoRequest(p, request, state, oauthRecords, { sha256Hex, hashPassword, verifyPassword, randomHex, safeEqualHex, jsonRes, failMap }) {
   async function ensureAdmin() {
     let admin = await state.storage.get("admin_account");
     if (!admin) {
       const salt = randomHex(16);
-      const passHash = await sha256Hex(`${salt}:123456`);
+      const passHash = await hashPassword("123456", salt);
       admin = { username: "MCJF", salt, passHash, epoch: 1, isDefaultPassword: true };
       await state.storage.put("admin_account", admin);
     }
@@ -619,13 +619,17 @@ export async function handleAdminDoRequest(p, request, state, oauthRecords, { sh
       return jsonRes({ ok: false, error: "too_many_attempts", message: `错误次数过多，请 ${retryAfter} 秒后再试。` }, 429);
     }
     const admin = await ensureAdmin();
-    const cand = await sha256Hex(`${admin.salt}:${password}`);
-    const ok = uname.toUpperCase() === admin.username.toUpperCase() && safeEqualHex(cand, admin.passHash);
+    const vr = await verifyPassword(password, admin.salt, admin.passHash);
+    const ok = uname.toUpperCase() === admin.username.toUpperCase() && vr.ok;
     if (!ok) {
       const nextCount = (rec && rec.until <= now ? 0 : (rec?.count || 0)) + 1;
       const lockMs = nextCount >= 5 ? 60000 : 0;
       failMap.set(clientIp, { count: nextCount, until: lockMs ? now + lockMs : 0 });
       return jsonRes({ ok: false, error: "invalid_credentials", message: lockMs ? "连续错误 5 次，已临时锁定 60 秒。" : "管理员账号或密码不正确。" }, 401);
+    }
+    if (vr.needsUpgrade) {
+      admin.passHash = await hashPassword(password, admin.salt);
+      await state.storage.put("admin_account", admin);
     }
     failMap.delete(clientIp);
     const token = randomHex(24);
@@ -666,10 +670,10 @@ export async function handleAdminDoRequest(p, request, state, oauthRecords, { sh
     const tokenHash = token ? await sha256Hex(token) : "";
     const sess = tokenHash ? oauthRecords.get(`adm:${tokenHash}`) : null;
     if (!sess || sess.epoch !== admin.epoch) return jsonRes({ ok: false, message: "登录状态已失效，请重新登录。" }, 401);
-    const oldCand = await sha256Hex(`${admin.salt}:${oldPassword}`);
-    if (!safeEqualHex(oldCand, admin.passHash)) return jsonRes({ ok: false, message: "当前密码不正确。" }, 401);
+    const oldVr = await verifyPassword(oldPassword, admin.salt, admin.passHash);
+    if (!oldVr.ok) return jsonRes({ ok: false, message: "当前密码不正确。" }, 401);
     const nextSalt = randomHex(16);
-    const nextHash = await sha256Hex(`${nextSalt}:${newPassword}`);
+    const nextHash = await hashPassword(newPassword, nextSalt);
     const nextAdmin = {
       ...admin,
       salt: nextSalt,
