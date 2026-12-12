@@ -170,6 +170,11 @@ function defaultConfig() {
       decisionModel: "gemini-decision-1",
       systemPrompt: "",
       timeoutMs: 15000
+    },
+    remoteUi: {
+      enabled: false,
+      salt: "",
+      passwordHash: ""
     }
   };
 }
@@ -186,7 +191,8 @@ function loadConfig() {
     ...defaultConfig(),
     ...parsed,
     aiReview: { ...defaultConfig().aiReview, ...(parsed.aiReview || {}) },
-    betaConfig: { ...defaultConfig().betaConfig, ...(parsed.betaConfig || {}) }
+    betaConfig: { ...defaultConfig().betaConfig, ...(parsed.betaConfig || {}) },
+    remoteUi: { ...defaultConfig().remoteUi, ...(parsed.remoteUi || {}) }
   };
 }
 
@@ -209,7 +215,81 @@ function mcpEndpointUrl() {
   const base = String(CFG.relayUrl || "https://gemini.mcjf.site").replace(/\/+$/, "");
   // legacyMode：复用单租户中继（如 gemini-hand-v2），MCP 端点固定为 /mcp，鉴权靠中继侧 AGENT_KEY
   if (CFG.legacyMode) return `${base}/mcp`;
-  return `${base}/u/${CFG.deviceId}/mcp?token=${CFG.mcpToken}`;
+  const linkPath = relayOAuthLinks ? `/link/${sha256(`mcp-hand/oauth-link:${CFG.mcpToken}`)}` : "";
+  return `${base}/u/${encodeURIComponent(CFG.deviceId)}${linkPath}/mcp?token=${encodeURIComponent(CFG.mcpToken)}`;
+}
+
+function remoteUiUrl() {
+  if (CFG.legacyMode) return "";
+  const base = String(CFG.relayUrl || "https://gemini.mcjf.site").replace(/\/+$/, "");
+  return `${base}/u/${encodeURIComponent(CFG.deviceId)}/ui`;
+}
+
+function syncRemoteUiToRelay(ws) {
+  if (!ws || ws.readyState !== 1 || CFG.legacyMode) return;
+  const rui = CFG.remoteUi || {};
+  const hasCustom = Boolean(rui.salt && rui.passwordHash);
+  const uname = String(CFG.username || "").trim().toLowerCase();
+  const enabled = Boolean(rui.enabled && (hasCustom || uname));
+  try {
+    ws.send(JSON.stringify({
+      type: "remote_ui_sync",
+      enabled,
+      salt: hasCustom ? String(rui.salt) : "",
+      passwordHash: hasCustom ? String(rui.passwordHash) : "",
+      username: uname
+    }));
+  } catch {}
+}
+
+function proxyLocalUiHttp(method, reqPath, body) {
+  return new Promise((resolve) => {
+    const m = String(method || "GET").toUpperCase();
+    const p = String(reqPath || "/");
+    if (!["GET", "POST"].includes(m) || (p !== "/" && !p.startsWith("/api/"))) {
+      return resolve({ status: 403, contentType: "application/json; charset=utf-8", body: JSON.stringify({ ok: false, error: "forbidden_path" }) });
+    }
+    const payload = m === "POST" ? String(body || "") : "";
+    const headers = { "x-mcphand-remote": "1" };
+    if (m === "POST") {
+      headers["content-type"] = "application/json; charset=utf-8";
+      headers["content-length"] = Buffer.byteLength(payload, "utf8");
+    }
+    const req = http.request({
+      host: "127.0.0.1",
+      port: Number(CFG.uiPort) || 8899,
+      method: m,
+      path: p,
+      headers,
+      timeout: 12000
+    }, (res) => {
+      const chunks = [];
+      let total = 0;
+      res.on("data", (c) => {
+        total += c.length;
+        if (total <= 850_000) chunks.push(c);
+      });
+      res.on("end", () => {
+        if (total > 850_000) {
+          return resolve({ status: 502, contentType: "application/json; charset=utf-8", body: JSON.stringify({ ok: false, error: "response_too_large" }) });
+        }
+        resolve({
+          status: res.statusCode || 200,
+          contentType: String(res.headers["content-type"] || "application/json; charset=utf-8"),
+          body: Buffer.concat(chunks).toString("utf8")
+        });
+      });
+    });
+    req.on("timeout", () => {
+      req.destroy();
+      resolve({ status: 504, contentType: "application/json; charset=utf-8", body: JSON.stringify({ ok: false, error: "local_ui_timeout" }) });
+    });
+    req.on("error", (err) => {
+      resolve({ status: 502, contentType: "application/json; charset=utf-8", body: JSON.stringify({ ok: false, error: String(err.message || err) }) });
+    });
+    if (payload) req.write(payload);
+    req.end();
+  });
 }
 
 // ---------------- 审计、历史、状态 ----------------
@@ -279,16 +359,34 @@ let jobSeq = 0;
 const bgJobs = new Map(); // job_id -> { id, pid, command, cwd, status, code, stdout, stderr, startedAt, endedAt }
 let wsClient = null;
 let wsConnected = false;
+let relayOAuthLinks = false;
 let wsLastError = "";
 
 // ---------------- 工作区沙箱校验 ----------------
+
+function realPathSafe(p) {
+  let cur = path.resolve(p);
+  const tail = [];
+  while (true) {
+    if (fs.existsSync(cur)) {
+      const realBase = fs.realpathSync(cur);
+      return tail.length ? path.join(realBase, ...tail.reverse()) : realBase;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) return path.resolve(p);
+    tail.push(path.basename(cur));
+    cur = parent;
+  }
+}
 
 function resolveSafePath(rawPath, needWrite = false) {
   const roots = getRoots();
   if (!roots.length) throw new Error("尚未配置任何工作区目录，请在本地控制台添加允许访问的文件夹。");
   const target = rawPath ? path.resolve(roots[0].path, rawPath) : roots[0].path;
+  const realTarget = realPathSafe(target);
   const matched = roots.find((r) => {
-    const rel = path.relative(r.path, target);
+    const realRoot = realPathSafe(r.path);
+    const rel = path.relative(realRoot, realTarget);
     return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
   });
   if (!matched) {
@@ -297,7 +395,7 @@ function resolveSafePath(rawPath, needWrite = false) {
   if (needWrite && matched.mode !== "rw") {
     throw new Error(`目录为只读模式 (ro)，拒绝写入：${target}`);
   }
-  return target;
+  return realTarget;
 }
 
 function snapshotFile(filePath) {
@@ -311,12 +409,34 @@ function snapshotFile(filePath) {
 // ---------------- 命令白名单与执行 ----------------
 
 const SAFE_CMD_RE = /^(node\s+--check|node\s+-v|node\s+--version|npm\s+-v|npm\s+test|git\s+(status|log|diff|branch)|ls|dir|pwd|whoami|echo)\b/i;
-const DANGEROUS_TOKENS = /[|&`<>]|\$\(|rm\s+-rf|del\s+\/s|format\s+|shutdown|reg\s+(add|delete)/i;
+const DANGEROUS_TOKENS = /[|&`<>;\r\n]|\$\(|rm\s+-rf|del\s+\/s|format\s+|shutdown|reg\s+(add|delete)/i;
 
 function isAutoSafeCommand(cmd) {
   const s = String(cmd || "").trim();
   if (!s || DANGEROUS_TOKENS.test(s)) return false;
   return SAFE_CMD_RE.test(s);
+}
+
+function runExec(file, args, cwd, timeoutMs = 20000) {
+  return new Promise((resolve) => {
+    const t0 = Date.now();
+    const child = spawn(file, args, { cwd, shell: false, windowsHide: true });
+    let stdout = "", stderr = "", killed = false;
+    const timer = setTimeout(() => {
+      killed = true;
+      try { child.kill(); } catch {}
+    }, Math.min(Math.max(Number(timeoutMs) || 20000, 1000), 60000));
+    child.stdout.on("data", (d) => { if (stdout.length < 200000) stdout += d.toString("utf8"); });
+    child.stderr.on("data", (d) => { if (stderr.length < 200000) stderr += d.toString("utf8"); });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      resolve({ code: code ?? -1, stdout, stderr, killed, ms: Date.now() - t0 });
+    });
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      resolve({ code: -1, stdout, stderr: String(err.message || err), killed: false, ms: Date.now() - t0 });
+    });
+  });
 }
 
 function runShell(command, cwd, timeoutMs = 20000) {
@@ -594,10 +714,17 @@ async function handleTool(tool, args = {}) {
 
     if (tool === "git_status" || tool === "git_diff" || tool === "git_log") {
       const cwd = resolveSafePath(args.cwd || "", false);
-      const cmd = tool === "git_status" ? "git status --short -b"
-        : tool === "git_diff" ? `git diff${args.staged ? " --staged" : ""}${args.path ? ` -- "${String(args.path).replace(/"/g, "")}"` : ""}`
-        : `git log -n ${Math.min(Number(args.n) || 10, 30)} --oneline`;
-      const res = await runShell(cmd, cwd, 15000);
+      let gitArgs;
+      if (tool === "git_status") {
+        gitArgs = ["status", "--short", "-b"];
+      } else if (tool === "git_diff") {
+        gitArgs = ["diff"];
+        if (args.staged) gitArgs.push("--staged");
+        if (args.path) gitArgs.push("--", String(args.path));
+      } else {
+        gitArgs = ["log", "-n", String(Math.min(Math.max(Number(args.n) || 10, 1), 30)), "--oneline"];
+      }
+      const res = await runExec("git", gitArgs, cwd, 15000);
       return { ok: res.code === 0, result: res };
     }
 
@@ -606,32 +733,37 @@ async function handleTool(tool, args = {}) {
       const createName = String(args.create || "").trim().replace(/[^a-zA-Z0-9._/-]/g, "");
       const checkoutName = String(args.checkout || "").trim().replace(/[^a-zA-Z0-9._/-]/g, "");
       if (!createName && !checkoutName) {
-        const res = await runShell("git branch -a", cwd, 15000);
+        const res = await runExec("git", ["branch", "-a"], cwd, 15000);
         return { ok: res.code === 0, result: res };
       }
-      const cmd = createName ? `git checkout -b "${createName}"` : `git checkout "${checkoutName}"`;
+      const gitArgs = createName ? ["checkout", "-b", createName] : ["checkout", checkoutName];
+      const cmd = `git ${gitArgs.join(" ")}`;
       return await gateSensitiveAction({
         tool,
         command: cmd,
         cwd,
         reason: createName ? `创建并切换 Git 分支 ${createName}` : `切换 Git 分支 ${checkoutName}`,
-        exec: () => runShell(cmd, cwd, 15000)
+        exec: () => runExec("git", gitArgs, cwd, 15000)
       });
     }
 
     if (tool === "git_commit") {
       const cwd = resolveSafePath(args.cwd || "", true);
-      const msg = String(args.message || "").trim().replace(/"/g, '\\"');
+      const msg = String(args.message || "").trim();
       if (!msg) return { ok: false, error: "empty_message", message: "提交信息 message 不能为空" };
-      const cmd = args.add_all
-        ? (IS_WIN ? `git add -A; git commit -m "${msg}"` : `git add -A && git commit -m "${msg}"`)
-        : `git commit -m "${msg}"`;
+      const cmd = args.add_all ? `git add -A && git commit -m "${msg.slice(0, 120)}"` : `git commit -m "${msg.slice(0, 120)}"`;
       return await gateSensitiveAction({
         tool,
         command: cmd,
         cwd,
         reason: `执行 Git 提交：${msg.slice(0, 60)}`,
-        exec: () => runShell(cmd, cwd, 20000)
+        exec: async () => {
+          if (args.add_all) {
+            const addRes = await runExec("git", ["add", "-A"], cwd, 15000);
+            if (addRes.code !== 0) return addRes;
+          }
+          return await runExec("git", ["commit", "-m", msg], cwd, 20000);
+        }
       });
     }
 
@@ -838,6 +970,7 @@ async function gateSensitiveAction({ tool, command = "", path: targetPath = "", 
 
 let reconnectTimer = null;
 function connectRelay() {
+  relayOAuthLinks = false;
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
   if (wsClient) {
     const old = wsClient;
@@ -858,18 +991,31 @@ function connectRelay() {
     let pingTimer = null;
 
     ws.addEventListener("open", () => {
+      if (wsClient !== ws) return;
       wsConnected = true;
       wsLastError = "";
       console.log(`[gemini-hand-open] 已连接中继：${base} (deviceId=${CFG.deviceId})`);
+      ws.send(JSON.stringify({ type: "ping" }));
+      syncRemoteUiToRelay(ws);
       pingTimer = setInterval(() => {
         if (ws.readyState === 1) ws.send(JSON.stringify({ type: "ping" }));
       }, 25000);
     });
 
     ws.addEventListener("message", async (ev) => {
+      if (wsClient !== ws) return;
       let msg;
       try { msg = JSON.parse(String(ev.data || "")); } catch { return; }
-      if (!msg || msg.type === "pong" || msg.id == null) return;
+      if (msg?.type === "pong") {
+        relayOAuthLinks = msg.oauthLinks === true;
+        return;
+      }
+      if (msg?.type === "ui_http" && msg.id != null) {
+        const res = await proxyLocalUiHttp(msg.method, msg.path, msg.body);
+        try { ws.send(JSON.stringify({ id: msg.id, type: "ui_http_res", ...res })); } catch {}
+        return;
+      }
+      if (!msg || msg.id == null) return;
       const nowTs = Date.now();
       const gapMs = lastToolCallAt ? nowTs - lastToolCallAt : Number.MAX_SAFE_INTEGER;
       lastToolCallAt = nowTs;
@@ -929,8 +1075,25 @@ function sendJson(res, status, obj) {
 }
 
 const uiServer = http.createServer(async (req, res) => {
+  // 安全校验：防 DNS Rebinding（限制 Host 为本机回环）与跨站 CSRF（限制 Origin 同源且 POST 必须为 application/json）
+  const hostHeader = String(req.headers.host || "").trim().toLowerCase();
+  if (hostHeader && !/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(hostHeader)) {
+    return sendJson(res, 403, { ok: false, error: "forbidden_host" });
+  }
   const url = new URL(req.url, "http://127.0.0.1");
   const p = url.pathname;
+  if (p.startsWith("/api/")) {
+    const origin = String(req.headers.origin || "").trim().toLowerCase();
+    if (origin && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(origin)) {
+      return sendJson(res, 403, { ok: false, error: "forbidden_origin" });
+    }
+    if (req.method === "POST") {
+      const ct = String(req.headers["content-type"] || "").toLowerCase();
+      if (!ct.includes("application/json")) {
+        return sendJson(res, 415, { ok: false, error: "content_type_must_be_json" });
+      }
+    }
+  }
 
   // 控制台页面：根路径、/index.html、以及任何带查询串/前端路由的 GET 都回同一份 ui.html，
   // 避免通知点击等入口带上 ?xxx / #xxx 或多余路径时落到 404 白屏。
@@ -978,9 +1141,11 @@ const uiServer = http.createServer(async (req, res) => {
       connected: wsConnected,
       lastError: wsLastError,
       mcpUrl: mcpEndpointUrl(),
+      remoteUiUrl: remoteUiUrl(),
       config: {
         ...CFG,
-        aiReview: { ...CFG.aiReview, hasKey: Boolean(CFG.aiReview.apiKey), apiKey: "" }
+        aiReview: { ...CFG.aiReview, hasKey: Boolean(CFG.aiReview.apiKey), apiKey: "" },
+        remoteUi: { enabled: Boolean(CFG.remoteUi?.enabled && (CFG.remoteUi?.passwordHash || CFG.username)), hasPassword: Boolean(CFG.remoteUi?.passwordHash), usesAccountPassword: Boolean(!CFG.remoteUi?.passwordHash && CFG.username) }
       },
       pending: [...pendingActions.values()]
         .filter((a) => a.status === "pending" || a.status === "running")
@@ -1043,13 +1208,30 @@ const uiServer = http.createServer(async (req, res) => {
           apiKey: body.aiReview.apiKey ? String(body.aiReview.apiKey).trim() : next.aiReview.apiKey
         };
       }
+      if (body.remoteUi && typeof body.remoteUi === "object") {
+        const cur = next.remoteUi || { enabled: false, salt: "", passwordHash: "" };
+        let salt = cur.salt || "";
+        let passwordHash = cur.passwordHash || "";
+        if (typeof body.remoteUi.password === "string" && body.remoteUi.password.length > 0) {
+          const pw = body.remoteUi.password;
+          if (pw.length < 6) throw new Error("远程访问密码至少需要 6 位字符");
+          salt = crypto.randomBytes(16).toString("hex");
+          passwordHash = sha256(`${salt}:${pw}`);
+        }
+        const enabled = typeof body.remoteUi.enabled === "boolean" ? body.remoteUi.enabled : Boolean(cur.enabled);
+        if (enabled && !passwordHash && !String(next.username || "").trim()) {
+          throw new Error("请先设置至少 6 位远程访问密码，再开启公网远程控制台");
+        }
+        next.remoteUi = { enabled, salt, passwordHash };
+      }
       if (body.rotateTokens) {
         next.mcpToken = crypto.randomBytes(24).toString("hex");
         needReconnect = true;
       }
       saveConfig(next);
       if (needReconnect) connectRelay();
-      return sendJson(res, 200, { ok: true, mcpUrl: mcpEndpointUrl() });
+      else if (body.remoteUi) syncRemoteUiToRelay(wsClient);
+      return sendJson(res, 200, { ok: true, mcpUrl: mcpEndpointUrl(), remoteUiUrl: remoteUiUrl() });
     } catch (err) {
       return sendJson(res, 400, { ok: false, error: err.message });
     }

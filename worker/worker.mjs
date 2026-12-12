@@ -13,16 +13,20 @@
  *   - 云端零内容落盘，不存用户文件、不存用户自动审核 API Key。
  */
 
-const VERSION = "1.0.0";
+import { ACCESS_SECONDS, handleOAuth, mcpResourcePath, OAuthRecords, randomHex, resourceMetadataUrl, sha256Hex } from "./oauth.mjs";
+import { buildAdminDashboardPage, buildAdminLoginPage, buildLandingPage, handleAdminDoRequest } from "./admin.mjs";
+
+const VERSION = "1.0.11";
 const PROTOCOL = "2025-11-25";
 const SERVER_NAME = "mcp-hand";
-const INSTRUCTIONS = "mcp-hand 提供本机工作区文件、Git 与受控终端能力。首次操作前请先调用 ws_info 查看允许的工作区路径与安全策略；遇到 needs_confirmation 时不要在第一次返回时就停下来，应每 5 秒调用 hand_confirm(action_id) 轮询，累计约 30 秒；30 秒仍未通过就怀疑这条指令在人工看来属于危险操作，改用更小粒度、意图更清晰的写法（绝对路径、一次一件事、删除走回收站、拆步骤），并在 reason 里写清影响范围；仍无结果再停下来向用户说明在等哪一步，不要空转、不要换命令绕过审批。";
+const INSTRUCTIONS = "mcp-hand 提供本机工作区文件、Git 与受控终端能力。首次操作前请先调用 ws_info 查看允许的工作区路径与安全策略；遇到 needs_confirmation 时不要在第一次返回时就停下来，应每 5 秒调用 hand_confirm(action_id) 轮询，累计约 30 秒；30 秒仍未通过就怀疑这条指令在人工看来属于危险操作，改用更小粒度、意图更清晰的写法（绝对路径、一次一件事、删除走回收站、拆步骤），并在 reason 里写清影响范围；仍无结果再停下来向用户说明在等哪一步，不要空转、不要换命令绕过审批。\n\n【版本自检】本次会话第一次调用 ws_info 或 hand_status 时，务必读取返回中的 version、latest_version、update_available、latest_changelog、update_reason 这几个字段。若 update_available 为 true，说明本机版本落后于最新版本，你必须在回复里明确告知用户“当前版本 x，最新版本 y”，并用 latest_changelog（或 update_reason）讲清楚这次更新改了什么、为什么值得更新，然后询问是否需要更新；只报版本号不说原因是不合格的。用户可以选择不更新，不要代替用户决定，也不要擅自执行更新。若 update_available 为 false，则只需记住当前已是最新，不必打扰用户。\n\n【更新执行】用户同意更新后，调用 hand_update(confirm=true) 执行；它会在后台运行更新脚本，daemon 随后自动重启重连。调用后等约 20~40 秒用 hand_status 复查 version，确认已变成新版本再回复用户。用户拒绝更新时不要调用该工具，也不要假装已经更新。";
 
 const TOOLS = [
   { name: "probe_echo", description: "原样返回 msg，链路连通性探针。", inputSchema: { type: "object", properties: { msg: { type: "string" } }, required: ["msg"] } },
   { name: "probe_sleep", description: "阻塞 sec 秒（上限 60s），用于等待审批轮询。", inputSchema: { type: "object", properties: { sec: { type: "number" } }, required: ["sec"] } },
-  { name: "ws_info", description: "返回本机工作区边界（允许目录、读写模式、安全档位、系统 shell）。", inputSchema: { type: "object", properties: {} } },
-  { name: "hand_status", description: "返回本机 daemon 在线状态、版本、待审批列表与任务进度。", inputSchema: { type: "object", properties: {} } },
+  { name: "ws_info", description: "返回本机工作区边界（允许目录、读写模式、安全档位、系统 shell），以及版本信息 version / latest_version / update_available。", inputSchema: { type: "object", properties: {} } },
+  { name: "hand_status", description: "返回本机 daemon 在线状态、版本、是否有新版本（latest_version / update_available）、待审批列表与任务进度。", inputSchema: { type: "object", properties: {} } },
+  { name: "hand_update", description: "把本机 daemon 更新到最新版本（需先征得用户同意）。不带 confirm 只返回版本差异与更新说明；confirm=true 才真正执行更新并重启 daemon。", inputSchema: { type: "object", properties: { confirm: { type: "boolean", description: "用户已同意更新时传 true" } } } },
   { name: "hand_confirm", description: "查询挂起操作的审批结果（sh_run / fs_delete 返回 needs_confirmation 后调用）。", inputSchema: { type: "object", properties: { action_id: { type: "string" } }, required: ["action_id"] } },
   { name: "fs_list", description: "列出目录内容（自动跳过 node_modules 与 .git）。", inputSchema: { type: "object", properties: { path: { type: "string" }, depth: { type: "number" } } } },
   { name: "fs_read", description: "读取工作区内文本文件，默认带行号，支持 offset/limit 分段续读。", inputSchema: { type: "object", properties: { path: { type: "string" }, offset: { type: "number" }, limit: { type: "number" }, raw: { type: "boolean" } }, required: ["path"] } },
@@ -46,24 +50,103 @@ const TOOLS = [
 
 const CORS = {
   "access-control-allow-origin": "*",
-  "access-control-allow-methods": "GET,POST,OPTIONS",
+  "access-control-allow-methods": "GET,POST,DELETE,OPTIONS",
   "access-control-allow-headers": "content-type,authorization,mcp-session-id,mcp-protocol-version,accept",
-  "access-control-expose-headers": "mcp-session-id,mcp-protocol-version"
+  "access-control-expose-headers": "mcp-session-id,mcp-protocol-version,www-authenticate"
 };
 
 const withCors = (h = {}) => ({ ...CORS, ...h });
+
+/** 从 CHANGELOG_JSON 读最新版本与更新说明，补进 hand_status / ws_info 的结果里 */
+async function versionNotice(env, localVersion) {
+  let entries = [];
+  try {
+    const parsed = JSON.parse(String(env?.CHANGELOG_JSON || "[]"));
+    entries = Array.isArray(parsed) ? parsed : (Array.isArray(parsed && parsed.entries) ? parsed.entries : (parsed && parsed.version ? [parsed] : []));
+  } catch {}
+  const vcmp = (a, b) => {
+    const x = String(a || "").split(".").map((n) => parseInt(n, 10) || 0);
+    const y = String(b || "").split(".").map((n) => parseInt(n, 10) || 0);
+    for (let i = 0; i < Math.max(x.length, y.length); i++) {
+      const d = (x[i] || 0) - (y[i] || 0);
+      if (d) return d > 0 ? 1 : -1;
+    }
+    return 0;
+  };
+  const latest = entries.map((e) => String((e && e.version) || "")).filter(Boolean).sort(vcmp).pop() || "";
+  const local = String(localVersion || "");
+  const newer = entries
+    .filter((e) => e && e.version && vcmp(String(e.version), local) > 0)
+    .sort((a, b) => vcmp(a.version, b.version));
+  const notes = [];
+  for (const e of newer) {
+    for (const n of Array.isArray(e.notes) ? e.notes : []) notes.push(String(n));
+  }
+  const avail = !!(latest && local && vcmp(latest, local) > 0);
+  return {
+    latest_version: latest,
+    update_available: avail,
+    latest_changelog: notes.slice(0, 12),
+    update_reason: avail
+      ? `${notes.length ? "本次更新包含：" + notes.join("；") + "。" : ""}请提示用户有新版本（${local} → ${latest}），把更新原因说清楚并询问是否更新；用户可以拒绝，不要自行执行更新；用户同意后调用 hand_update(confirm=true) 执行。`
+      : `本机已是最新（${local}）。`
+  };
+}
+
+/** 站点今日额度：查 Cloudflare GraphQL（60 秒缓存），只给 owner 设备看 */
+async function fetchUsage(env) {
+  const token = String(env?.CF_API_TOKEN || "").trim();
+  const accountId = String(env?.CF_ACCOUNT_ID || "").trim();
+  if (!token || !accountId) return { ok: false, reason: "not_configured" };
+  const day = new Date().toISOString().slice(0, 10);
+  const slot = Math.floor(Date.now() / 60000);
+  const cacheKey = new Request(`https://cache.internal/usage/${accountId}/${slot}`);
+  const cache = caches.default;
+  const hit = await cache.match(cacheKey);
+  if (hit) return await hit.json();
+
+  const query = `query($tag:String!,$d:String!){viewer{accounts(filter:{accountTag:$tag}){workersInvocationsAdaptive(filter:{date_geq:$d,scriptName:"gemini-hand-open"},limit:50){sum{requests errors} dimensions{date}} durableObjectsInvocationsAdaptiveGroups(filter:{date_geq:$d},limit:50){sum{requests} dimensions{date}} durableObjectsPeriodicGroups(filter:{date_geq:$d},limit:50){sum{duration} dimensions{date}}}}}`;
+  let out = { ok: false, reason: "upstream_error", date: day };
+  try {
+    const r = await fetch("https://api.cloudflare.com/client/v4/graphql", {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ query, variables: { tag: accountId, d: day } })
+    });
+    const j = await r.json();
+    if (j && Array.isArray(j.errors) && j.errors.length) {
+      out = { ok: false, reason: "graphql_error", message: String(j.errors[0].message || ""), date: day };
+    } else {
+      const acc = j?.data?.viewer?.accounts?.[0] || {};
+      const pick = (arr) => ((arr || []).find((x) => x && x.dimensions && x.dimensions.date === day) || {}).sum || {};
+      const w = pick(acc.workersInvocationsAdaptive);
+      const doc = pick(acc.durableObjectsInvocationsAdaptiveGroups);
+      const dur = pick(acc.durableObjectsPeriodicGroups);
+      out = {
+        ok: true,
+        date: day,
+        tz: "UTC",
+        workers: { requests: Number(w.requests) || 0, errors: Number(w.errors) || 0, limit: 100000 },
+        durableObjects: {
+          requests: Number(doc.requests) || 0,
+          durationGbS: Math.round((Number(dur.duration) || 0) * 10) / 10,
+          durationLimitGbS: 13000
+        },
+        updated: Date.now()
+      };
+    }
+  } catch (e) {
+    out = { ok: false, reason: "fetch_failed", message: String(e?.message || e), date: day };
+  }
+  try {
+    await cache.put(cacheKey, new Response(JSON.stringify(out), {
+      headers: { "content-type": "application/json", "cache-control": "max-age=55" }
+    }));
+  } catch {}
+  return out;
+}
 const sessionId = () => "hand-" + Math.random().toString(36).slice(2, 12).padEnd(10, "0");
 
-async function sha256Hex(str) {
-  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(String(str || "")));
-  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-function randomHex(bytes = 24) {
-  const arr = new Uint8Array(bytes);
-  crypto.getRandomValues(arr);
-  return [...arr].map((b) => b.toString(16).padStart(2, "0")).join("");
-}
 
 function base32ToBytes(b32) {
   const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
@@ -131,6 +214,412 @@ function validDeviceId(id) {
   return typeof id === "string" && /^[a-zA-Z0-9_-]{8,64}$/.test(id);
 }
 
+function safeEqualHex(a, b) {
+  const s1 = String(a || ""), s2 = String(b || "");
+  if (s1.length !== s2.length || !s1.length) return false;
+  let diff = 0;
+  for (let i = 0; i < s1.length; i++) diff |= s1.charCodeAt(i) ^ s2.charCodeAt(i);
+  return diff === 0;
+}
+
+function parseCookie(header, name) {
+  const parts = String(header || "").split(";");
+  for (const part of parts) {
+    const idx = part.indexOf("=");
+    if (idx < 0) continue;
+    if (part.slice(0, idx).trim() === name) return decodeURIComponent(part.slice(idx + 1).trim());
+  }
+  return "";
+}
+
+function escapeHtml(s) {
+  return String(s || "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c]));
+}
+
+function buildRemoteLoginPage(deviceId, basePath, online) {
+  const safeId = escapeHtml(deviceId);
+  const safeBase = escapeHtml(basePath);
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>远程控制台登录 · mcp-hand</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    min-height: 100vh; display: grid; place-items: center; padding: 20px;
+    font-family: "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+    background: radial-gradient(circle at 80% 10%, rgba(165,180,252,.28), transparent 42%), radial-gradient(circle at 18% 90%, rgba(125,211,252,.26), transparent 44%), #f4f7fb;
+    color: #17233a;
+  }
+  .card {
+    width: min(420px, 100%); background: #fff; border: 1px solid #dfe5ef;
+    border-radius: 20px; padding: 28px 26px; box-shadow: 0 18px 44px -22px rgba(22,37,73,.22);
+    display: grid; gap: 16px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .logo {
+    width: 34px; height: 34px; border-radius: 10px; background: #3849be; color: #fff;
+    display: grid; place-items: center; font: 800 15px ui-monospace, Consolas, monospace;
+  }
+  .title { font-size: 18px; font-weight: 800; }
+  .sub { font-size: 13px; color: #52627b; line-height: 1.6; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 7px; padding: 4px 11px; border-radius: 999px;
+    font-size: 12px; font-weight: 600; background: ${online ? "rgba(34,197,94,.12)" : "rgba(239,68,68,.12)"};
+    color: ${online ? "#15803d" : "#dc2626"}; width: fit-content;
+  }
+  .pill i { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+  label { display: block; font-size: 12.5px; font-weight: 700; margin-bottom: 6px; }
+  input {
+    width: 100%; height: 42px; padding: 0 13px; border-radius: 11px; border: 1px solid #cbd5e4;
+    background: #f5f7fb; color: #17233a; font: 14px inherit; outline: none;
+  }
+  input:focus { border-color: #3849be; background: #fff; box-shadow: 0 0 0 3px rgba(56,73,190,.12); }
+  button {
+    width: 100%; height: 42px; border: 0; border-radius: 999px; background: #3849be; color: #fff;
+    font: 700 14px inherit; cursor: pointer; transition: background .15s;
+  }
+  button:hover { background: #2c3ba2; }
+  button:disabled { opacity: .6; cursor: not-allowed; }
+  .err { font-size: 12.5px; color: #dc2626; min-height: 18px; }
+  .prog { display: none; gap: 8px; padding: 12px 14px; border-radius: 12px; background: #f5f7fc; border: 1px solid #e1e7f4; }
+  .prog.show { display: grid; }
+  .prog-meta { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 12px; color: #475569; font-weight: 600; }
+  .prog-pct { font-variant-numeric: tabular-nums; color: #3849be; font-weight: 700; }
+  .prog-track { height: 8px; border-radius: 999px; background: #e2e8f5; overflow: hidden; }
+  .prog-fill { height: 100%; width: 0%; border-radius: 999px; background: linear-gradient(90deg, #3849be, #3b82f6, #22c55e); transition: width .22s ease; }
+  .foot { font-size: 11.5px; color: #64708a; border-top: 1px solid #edf1f7; padding-top: 12px; }
+  code { font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; }
+</style>
+</head>
+<body>
+  <form class="card" id="loginForm">
+    <div class="brand">
+      <div class="logo">H</div>
+      <div>
+        <div class="title">mcp-hand 远程控制台</div>
+        <div class="sub">设备 <code>${safeId}</code></div>
+      </div>
+    </div>
+    <div class="pill"><i></i>${online ? "本机客户端在线" : "本机客户端当前离线"}</div>
+    <div>
+      <label for="pw">访问密码</label>
+      <input id="pw" type="password" autocomplete="current-password" placeholder="输入本机设置的远程访问密码" required autofocus>
+    </div>
+    <div class="prog" id="prog" role="status" aria-live="polite">
+      <div class="prog-meta"><span id="progText">准备验证…</span><span class="prog-pct" id="progPct">0%</span></div>
+      <div class="prog-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="progBar"><div class="prog-fill" id="progFill"></div></div>
+    </div>
+    <div class="err" id="err"></div>
+    <button type="submit" id="btn">登录控制台</button>
+    <div class="foot">登录会话仅对当前设备有效（24 小时），可随时在本机设置中关闭或修改密码以立即吊销。</div>
+  </form>
+  <script>
+    const form = document.getElementById('loginForm');
+    const pw = document.getElementById('pw');
+    const err = document.getElementById('err');
+    const btn = document.getElementById('btn');
+    const prog = document.getElementById('prog');
+    const progText = document.getElementById('progText');
+    const progPct = document.getElementById('progPct');
+    const progFill = document.getElementById('progFill');
+    const progBar = document.getElementById('progBar');
+    let curPct = 0;
+    let crawlTimer = 0;
+
+    function setProgress(pct, text) {
+      curPct = Math.max(curPct, Math.min(100, Math.round(pct)));
+      prog.classList.add('show');
+      progFill.style.width = curPct + '%';
+      progPct.textContent = curPct + '%';
+      progBar.setAttribute('aria-valuenow', String(curPct));
+      if (text) progText.textContent = text;
+    }
+    function stopCrawl() {
+      if (crawlTimer) { clearInterval(crawlTimer); crawlTimer = 0; }
+    }
+    function resetProgress() {
+      stopCrawl();
+      curPct = 0;
+      prog.classList.remove('show');
+      progFill.style.width = '0%';
+      progPct.textContent = '0%';
+    }
+
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      err.textContent = '';
+      btn.disabled = true;
+      pw.disabled = true;
+      btn.textContent = '验证密码中…';
+      curPct = 0;
+      setProgress(12, '正在验证访问密码…');
+      try {
+        const r = await fetch('${safeBase}/__auth/login', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ password: pw.value })
+        });
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok || !j.ok) {
+          resetProgress();
+          err.textContent = j.message || '密码不正确或远程控制台未开启。';
+          pw.disabled = false;
+          btn.disabled = false;
+          btn.textContent = '登录控制台';
+          pw.focus();
+          pw.select();
+          return;
+        }
+
+        btn.textContent = '正在加载控制台…';
+        setProgress(28, '验证通过，正在通过加密隧道连接本机…');
+        crawlTimer = setInterval(() => {
+          if (curPct < 54) setProgress(curPct + 2);
+        }, 260);
+
+        const uiRes = await fetch('${safeBase}/__app', { cache: 'no-store', credentials: 'same-origin' });
+        stopCrawl();
+        if (!uiRes.ok) {
+          setProgress(100, '正在跳转…');
+          location.reload();
+          return;
+        }
+
+        const total = Number(uiRes.headers.get('x-remote-ui-bytes') || uiRes.headers.get('content-length') || 0);
+        let html = '';
+        if (uiRes.body && typeof uiRes.body.getReader === 'function') {
+          const reader = uiRes.body.getReader();
+          const decoder = new TextDecoder();
+          let loaded = 0;
+          setProgress(56, '正在接收控制台页面…');
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            loaded += value.byteLength;
+            html += decoder.decode(value, { stream: true });
+            const kb = Math.round(loaded / 1024);
+            if (total > 0) {
+              const frac = Math.min(1, loaded / total);
+              const totalKb = Math.round(total / 1024);
+              setProgress(56 + frac * 40, '正在加载控制台（' + kb + ' / ' + totalKb + ' KB）…');
+            } else {
+              setProgress(Math.min(94, 56 + (loaded / 520000) * 38), '正在加载控制台（已接收 ' + kb + ' KB）…');
+            }
+          }
+          html += decoder.decode();
+        } else {
+          setProgress(75, '正在接收控制台页面…');
+          html = await uiRes.text();
+        }
+
+        setProgress(100, '加载完成，正在进入控制台…');
+        await new Promise((res) => setTimeout(res, 120));
+        if (html && html.includes('<html')) {
+          document.open();
+          document.write(html);
+          document.close();
+        } else {
+          location.reload();
+        }
+      } catch {
+        resetProgress();
+        err.textContent = '网络请求失败或本机响应超时，请稍后重试。';
+        pw.disabled = false;
+        btn.disabled = false;
+        btn.textContent = '登录控制台';
+      }
+    });
+  </script>
+</body>
+</html>`;
+}
+
+function buildRemoteLoaderPage(deviceId, basePath) {
+  const safeId = escapeHtml(deviceId);
+  const safeBase = escapeHtml(basePath);
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>正在连接本机控制台 · mcp-hand</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    min-height: 100vh; display: grid; place-items: center; padding: 20px;
+    font-family: "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+    background: radial-gradient(circle at 80% 10%, rgba(165,180,252,.28), transparent 42%), radial-gradient(circle at 18% 90%, rgba(125,211,252,.26), transparent 44%), #f4f7fb;
+    color: #17233a;
+  }
+  .card {
+    width: min(420px, 100%); background: #fff; border: 1px solid #dfe5ef;
+    border-radius: 20px; padding: 28px 26px; box-shadow: 0 18px 44px -22px rgba(22,37,73,.22);
+    display: grid; gap: 16px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .logo {
+    width: 34px; height: 34px; border-radius: 10px; background: #3849be; color: #fff;
+    display: grid; place-items: center; font: 800 15px ui-monospace, Consolas, monospace;
+  }
+  .title { font-size: 17px; font-weight: 800; }
+  .sub { font-size: 12.5px; color: #52627b; }
+  .meta { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 13px; color: #334155; font-weight: 600; }
+  .pct { font-variant-numeric: tabular-nums; color: #3849be; font-weight: 800; }
+  .track { height: 10px; border-radius: 999px; background: #e2e8f5; overflow: hidden; position: relative; }
+  .fill {
+    height: 100%; width: 12%; border-radius: 999px;
+    background: linear-gradient(90deg, #3849be, #3b82f6, #22c55e, #3b82f6);
+    background-size: 200% 100%;
+    animation: shimmer 1.4s linear infinite;
+    transition: width .22s ease;
+  }
+  @keyframes shimmer { from { background-position: 0% 0; } to { background-position: 200% 0; } }
+  .err { font-size: 12.5px; color: #dc2626; display: none; line-height: 1.5; }
+  .actions { display: none; gap: 10px; }
+  .actions.show { display: flex; }
+  button {
+    height: 38px; padding: 0 16px; border-radius: 999px; border: 1px solid #cbd5e4;
+    background: #fff; color: #17233a; font: 600 13px inherit; cursor: pointer;
+  }
+  button.primary { background: #3849be; border-color: #3849be; color: #fff; }
+  code { font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="brand">
+      <div class="logo">H</div>
+      <div>
+        <div class="title">正在加载远程控制台</div>
+        <div class="sub">设备 <code>${safeId}</code></div>
+      </div>
+    </div>
+    <div class="meta"><span id="txt">正在通过加密隧道连接本机…</span><span class="pct" id="pct">12%</span></div>
+    <div class="track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="12" id="bar"><div class="fill" id="fill"></div></div>
+    <div class="err" id="err"></div>
+    <div class="actions" id="actions">
+      <button class="primary" onclick="location.reload()">重新加载</button>
+      <button id="btnOut">退出登录</button>
+    </div>
+  </div>
+  <script>
+    const txt = document.getElementById('txt');
+    const pct = document.getElementById('pct');
+    const fill = document.getElementById('fill');
+    const bar = document.getElementById('bar');
+    const err = document.getElementById('err');
+    const actions = document.getElementById('actions');
+    document.getElementById('btnOut').onclick = async () => {
+      try { await fetch('${safeBase}/__auth/logout', { method: 'POST' }); } catch {}
+      location.reload();
+    };
+    let cur = 12;
+    function setP(p, t) {
+      cur = Math.max(cur, Math.min(100, Math.round(p)));
+      fill.style.width = cur + '%';
+      pct.textContent = cur + '%';
+      bar.setAttribute('aria-valuenow', String(cur));
+      if (t) txt.textContent = t;
+    }
+    const crawl = setInterval(() => { if (cur < 48) setP(cur + 3); }, 220);
+    (async () => {
+      try {
+        const res = await fetch('${safeBase}/__app', { cache: 'no-store', credentials: 'same-origin' });
+        clearInterval(crawl);
+        if (res.status === 401 || res.status === 403) {
+          location.reload();
+          return;
+        }
+        if (!res.ok) {
+          const j = await res.json().catch(() => ({}));
+          throw new Error(j.message || ('HTTP ' + res.status));
+        }
+        const total = Number(res.headers.get('x-remote-ui-bytes') || res.headers.get('content-length') || 0);
+        let html = '';
+        if (res.body && typeof res.body.getReader === 'function') {
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let loaded = 0;
+          setP(52, '正在从本机接收控制台…');
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            loaded += value.byteLength;
+            html += decoder.decode(value, { stream: true });
+            const kb = Math.round(loaded / 1024);
+            if (total > 0) {
+              const frac = Math.min(1, loaded / total);
+              setP(52 + frac * 44, '正在接收控制台（' + kb + ' / ' + Math.round(total / 1024) + ' KB）…');
+            } else {
+              setP(Math.min(95, 52 + (loaded / 520000) * 42), '正在接收控制台（已接收 ' + kb + ' KB）…');
+            }
+          }
+          html += decoder.decode();
+        } else {
+          setP(75, '正在从本机接收控制台…');
+          html = await res.text();
+        }
+        setP(100, '加载完成，正在进入控制台…');
+        await new Promise((r) => setTimeout(r, 80));
+        if (html && html.includes('<html')) {
+          document.open();
+          document.write(html);
+          document.close();
+        } else {
+          throw new Error('本机返回的页面内容不完整');
+        }
+      } catch (e) {
+        clearInterval(crawl);
+        txt.textContent = '加载失败';
+        err.style.display = 'block';
+        err.textContent = (e && e.message) ? e.message : '网络请求失败或本机未在线，请稍后重试。';
+        actions.classList.add('show');
+      }
+    })();
+  </script>
+</body>
+</html>`;
+}
+
+function buildRemoteStatusPage(title, message, showLogout, basePath) {
+  const safeBase = escapeHtml(basePath);
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>${escapeHtml(title)} · mcp-hand</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { min-height: 100vh; display: grid; place-items: center; padding: 20px; font-family: "PingFang SC", "Microsoft YaHei", system-ui, sans-serif; background: #f4f7fb; color: #17233a; }
+  .card { width: min(440px, 100%); background: #fff; border: 1px solid #dfe5ef; border-radius: 20px; padding: 28px 26px; box-shadow: 0 18px 44px -22px rgba(22,37,73,.2); display: grid; gap: 14px; }
+  h1 { font-size: 18px; font-weight: 800; }
+  p { font-size: 13.5px; color: #52627b; line-height: 1.65; }
+  .row { display: flex; gap: 10px; margin-top: 6px; }
+  button { height: 38px; padding: 0 18px; border-radius: 999px; border: 1px solid #cbd5e4; background: #fff; color: #17233a; font: 600 13px inherit; cursor: pointer; }
+  button.primary { background: #3849be; border-color: #3849be; color: #fff; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>${escapeHtml(title)}</h1>
+    <p>${escapeHtml(message)}</p>
+    <div class="row">
+      <button class="primary" onclick="location.reload()">刷新重试</button>
+      ${showLogout ? `<button id="btnOut">退出登录</button>` : ""}
+    </div>
+  </div>
+  ${showLogout ? `<script>document.getElementById('btnOut').onclick = async () => { await fetch('${safeBase}/__auth/logout', { method: 'POST' }); location.reload(); };</script>` : ""}
+</body>
+</html>`;
+}
+
 function toMcpContent(reply) {
   if (reply && reply.error === "agent_offline") {
     return { content: [{ type: "text", text: reply.message || "本机客户端未在线，请先在电脑上启动 daemon.mjs。" }], isError: true };
@@ -146,17 +635,7 @@ function toMcpContent(reply) {
   return { content: [{ type: "text", text: JSON.stringify(reply || { ok: false, error: "unknown" }, null, 2) }], isError: true };
 }
 
-async function handleMcpForHub(request, stub, mcpToken) {
-  // 校验 MCP Token
-  const authRes = await stub.fetch("https://hub/verify-mcp", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ token: mcpToken })
-  });
-  if (!authRes.ok) {
-    return jsonRes({ jsonrpc: "2.0", id: null, error: { code: -32001, message: "Unauthorized MCP token" } }, 401);
-  }
-
+async function handleMcpForHub(request, stub, env) {
   let msg;
   try { msg = JSON.parse(await request.text()); }
   catch { return jsonRes({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }, 400); }
@@ -196,7 +675,15 @@ async function handleMcpForHub(request, stub, mcpToken) {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ tool: name, args })
       });
-      const reply = await callRes.json().catch(() => ({ ok: false, error: "hub_bad_json" }));
+      let reply = await callRes.json().catch(() => ({ ok: false, error: "hub_bad_json" }));
+      // 老版本 daemon 没有 hand_update 分支：把 unknown_tool 改写成能照做的指引，避免 AI 卡在"未知工具"
+      if (name === "hand_update" && reply && reply.ok === false && reply.error === "unknown_tool") {
+        reply = { ok: false, error: "client_too_old", message: "本机 daemon 版本过旧，还不支持自动更新。请让用户在本地控制台点一下更新（或手动运行 updater.mjs），升级完成后再调用 hand_update。" };
+      }
+      // 版本信息由中继补齐：老版本客户端不会自己上报 latest_version，靠中继注入才能触发更新提示
+      if ((name === "hand_status" || name === "ws_info") && reply && reply.ok && reply.result && typeof reply.result === "object") {
+        try { Object.assign(reply.result, await versionNotice(env, reply.result.version)); } catch {}
+      }
       const mcpOut = toMcpContent(reply);
       // daemon 判定为新会话首个调用时，会带 _guide；这里置顶成独立文本块，确保 AI 一定先读到
       if (reply && typeof reply._guide === "string" && reply._guide.trim()) {
@@ -229,16 +716,93 @@ export class DeviceHub {
     this.lastSeen = 0;
     this.agentKeyHash = "";
     this.mcpTokenHash = "";
+    this.oauthLinkHash = "";
+    this.oauthBinding = "";
+    this.remoteUiEnabled = false;
+    this.remoteUiSalt = "";
+    this.remoteUiHash = "";
+    this.remoteUiUsername = "";
+    this.remoteUiEpoch = 1;
+    this.remoteFail = new Map();
+    this.anonIdHash = "";
+    this._presenceAt = 0;
     this.state.blockConcurrencyWhile(async () => {
-      this.lastSeen = (await this.state.storage.get("last_seen")) || 0;
-      this.agentKeyHash = (await this.state.storage.get("agent_key_hash")) || "";
-      this.mcpTokenHash = (await this.state.storage.get("mcp_token_hash")) || "";
+      const saved = await this.state.storage.get([
+        "last_seen", "agent_key_hash", "mcp_token_hash", "oauth_link_hash", "oauth_binding",
+        "remote_ui_enabled", "remote_ui_salt", "remote_ui_hash", "remote_ui_username", "remote_ui_epoch"
+      ]);
+      this.lastSeen = saved.get("last_seen") || 0;
+      this.agentKeyHash = saved.get("agent_key_hash") || "";
+      this.mcpTokenHash = saved.get("mcp_token_hash") || "";
+      this.oauthLinkHash = saved.get("oauth_link_hash") || "";
+      this.oauthBinding = saved.get("oauth_binding") || "";
+      this.remoteUiEnabled = saved.get("remote_ui_enabled") === true;
+      this.remoteUiSalt = saved.get("remote_ui_salt") || "";
+      this.remoteUiHash = saved.get("remote_ui_hash") || "";
+      this.remoteUiUsername = saved.get("remote_ui_username") || "";
+      this.remoteUiEpoch = Number(saved.get("remote_ui_epoch")) || 1;
     });
+  }
+
+  get oauthRecords() {
+    return this.records ??= new OAuthRecords(this.state.storage.sql);
+  }
+
+  reportAnonPresence(online) {
+    if (!this.anonIdHash || !this.env?.HUB) return;
+    const now = Date.now();
+    if (online && this._presenceAt && now - this._presenceAt < 600000) return;
+    this._presenceAt = online ? now : 0;
+    try {
+      const adm = this.env.HUB.get(this.env.HUB.idFromName("admin:global"));
+      adm.fetch("https://hub/admin/presence", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ idHash: this.anonIdHash, online: Boolean(online) })
+      }).catch(() => {});
+    } catch {}
   }
 
   async fetch(request) {
     const url = new URL(request.url);
     const p = url.pathname;
+
+    if (p.startsWith("/admin/")) {
+      const handled = await handleAdminDoRequest(p, request, this.state, this.oauthRecords, {
+        sha256Hex,
+        randomHex,
+        safeEqualHex,
+        jsonRes,
+        failMap: this.remoteFail
+      });
+      if (handled) return handled;
+    }
+
+    if (p.startsWith("/oauth/records/")) {
+      const { key, value, seconds } = await request.json();
+      const records = this.oauthRecords;
+      if (p === "/oauth/records/get") return Response.json(records.get(key));
+      if (p === "/oauth/records/take") return Response.json(records.take(key));
+      if (p === "/oauth/records/put") {
+        records.put(key, value, seconds);
+        return Response.json(true);
+      }
+    }
+
+    if (p === "/oauth/device/bind") {
+      const { linkHash, directTokenHash } = await request.json();
+      if (!this.oauthBinding || (linkHash !== this.oauthLinkHash && directTokenHash !== this.mcpTokenHash)) {
+        return Response.json(null, { status: 403 });
+      }
+      return Response.json({ binding: this.oauthBinding });
+    }
+
+    if (p === "/oauth/device/issue") {
+      const { accessHash, origin, binding } = await request.json();
+      if (!this.oauthBinding || binding !== this.oauthBinding) return Response.json(null, { status: 403 });
+      this.oauthRecords.put(`access:${accessHash}`, { origin, binding }, ACCESS_SECONDS);
+      return Response.json(true);
+    }
 
     // 1. 本机 daemon 建立 WebSocket 反连（首次连接锁定 agentKey 哈希与 mcpToken 哈希）
     if (p === "/agent") {
@@ -257,9 +821,14 @@ export class DeviceHub {
       }
       if (mcpToken.length >= 16) {
         const tokHash = await sha256Hex(mcpToken);
-        if (tokHash !== this.mcpTokenHash) {
+        if (tokHash !== this.mcpTokenHash || !this.oauthBinding) {
+          const link = await sha256Hex(`mcp-hand/oauth-link:${mcpToken}`);
+          this.oauthLinkHash = await sha256Hex(link);
+          this.oauthBinding = randomHex();
           this.mcpTokenHash = tokHash;
-          await this.state.storage.put("mcp_token_hash", tokHash);
+          await this.state.storage.put({
+            mcp_token_hash: tokHash, oauth_link_hash: this.oauthLinkHash, oauth_binding: this.oauthBinding
+          });
         }
       }
 
@@ -270,28 +839,49 @@ export class DeviceHub {
 
       const pair = new WebSocketPair();
       this.state.acceptWebSocket(pair[1]);
+      const ah = url.searchParams.get("anon_hash") || "";
+      if (/^[0-9a-f]{16}$/i.test(ah)) {
+        this.anonIdHash = ah;
+        this._presenceAt = 0;
+        this.reportAnonPresence(true);
+      }
       this.lastSeen = Date.now();
-      await this.state.storage.put("last_seen", this.lastSeen);
+      // 重连不再每次都写盘：默认 10 分钟落一次即可（hibernation 期间实例不活跃，写入纯属浪费额度）
+      const writeGap = Number(this.env?.LAST_SEEN_WRITE_MS) || 600000;
+      if (!this._lastSeenWriteAt || this.lastSeen - this._lastSeenWriteAt >= writeGap) {
+        this._lastSeenWriteAt = this.lastSeen;
+        this.state.storage.put("last_seen", this.lastSeen).catch(() => {});
+      }
       return new Response(null, { status: 101, webSocket: pair[0] });
     }
 
-    // 2. 校验 MCP Token（若设备设置了 mcpTokenHash 则强制校验）
+    // 2. Edges check either a legacy direct token or an OAuth token scoped to this room.
     if (p === "/verify-mcp") {
-      if (!this.mcpTokenHash) return jsonRes({ ok: true });
       const body = await request.json().catch(() => ({}));
-      const tokHash = await sha256Hex(body.token || "");
-      if (tokHash !== this.mcpTokenHash) return jsonRes({ ok: false }, 401);
-      return jsonRes({ ok: true });
+      if (!this.mcpTokenHash || typeof body.token !== "string" || !body.token) return jsonRes({ ok: false }, 401);
+      const hash = await sha256Hex(body.token);
+      if (hash === this.mcpTokenHash) return jsonRes({ ok: true });
+      if (body.bearer && /^oauth\.[0-9a-f]{48}$/.test(body.token)) {
+        const access = this.oauthRecords.get(`access:${hash}`);
+        const ok = Boolean(access && access.origin === body.origin && access.binding === this.oauthBinding);
+        return jsonRes({ ok }, ok ? 200 : 401);
+      }
+      return jsonRes({ ok: false }, 401);
     }
 
-    // 3. 查询设备在线状态
+    // 3. 查询设备在线状态（2 秒软缓存，避免状态轮询反复唤醒计费）
     if (p === "/status") {
-      return jsonRes({
+      const now = Date.now();
+      if (this._stBody && now - this._stAt < 2000) return jsonRes(this._stBody);
+      const body = {
         connected: this.state.getWebSockets().length > 0,
         last_seen: this.lastSeen,
         pending: this.pending.size,
         claimed: Boolean(this.agentKeyHash)
-      });
+      };
+      this._stBody = body;
+      this._stAt = now;
+      return jsonRes(body);
     }
 
     // 4. 转发工具调用给本机 daemon
@@ -307,21 +897,135 @@ export class DeviceHub {
       for (const ws of sockets) {
         try { ws.send(frame); } catch {}
       }
-      const timeoutMs = Math.min(Math.max(Number(payload.timeout_ms) || 120000, 1000), 240000);
+      const defT = Number(this.env?.CALL_TIMEOUT_MS) || 15000;
+      const maxT = Number(this.env?.CALL_TIMEOUT_MAX_MS) || 90000;
+      const timeoutMs = Math.min(Math.max(Number(payload.timeout_ms) || defT, 1000), maxT);
       const timeout = new Promise((resolve) => setTimeout(() => resolve({ ok: false, error: "timeout", message: `${payload.tool} 超时未响应` }), timeoutMs));
       const reply = await Promise.race([wait, timeout]);
       this.pending.delete(id);
       return jsonRes(reply);
     }
 
+    // 4b. 公网远程控制台：密码登录 / Session 校验 / 登出 / WebSocket HTTP 代理
+    if (p === "/remote-ui/login") {
+      const body = await request.json().catch(() => ({}));
+      const password = String(body.password || "");
+      const deviceId = String(body.deviceId || "");
+      const clientIp = String(body.clientIp || "unknown").slice(0, 64);
+      const hasCustomPw = Boolean(this.remoteUiSalt && this.remoteUiHash);
+      const hasAccountPw = Boolean(this.remoteUiUsername && this.env?.HUB);
+      if (!this.remoteUiEnabled || (!hasCustomPw && !hasAccountPw)) {
+        return jsonRes({ ok: false, error: "remote_ui_disabled", message: "该设备未开启公网远程控制台。" }, 403);
+      }
+      const now = Date.now();
+      const rec = this.remoteFail.get(clientIp);
+      if (rec && rec.until > now) {
+        const retryAfter = Math.ceil((rec.until - now) / 1000);
+        return jsonRes({ ok: false, error: "too_many_attempts", retryAfter, message: `密码错误次数过多，请 ${retryAfter} 秒后再试。` }, 429);
+      }
+      let passOk = false;
+      if (hasCustomPw) {
+        const cand = await sha256Hex(`${this.remoteUiSalt}:${password}`);
+        passOk = safeEqualHex(cand, this.remoteUiHash);
+      } else if (hasAccountPw) {
+        const authStub = this.env.HUB.get(this.env.HUB.idFromName(`auth:${this.remoteUiUsername}`));
+        const vr = await authStub.fetch("https://hub/auth-verify-password", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ deviceId, password })
+        });
+        passOk = vr.ok;
+      }
+      if (!passOk) {
+        const nextCount = (rec && rec.until <= now ? 0 : (rec?.count || 0)) + 1;
+        const lockMs = nextCount >= 5 ? 60000 : 0;
+        this.remoteFail.set(clientIp, { count: nextCount, until: lockMs ? now + lockMs : 0 });
+        return jsonRes({ ok: false, error: "wrong_password", message: lockMs ? "密码连续错误 5 次，已临时锁定 60 秒。" : "访问密码不正确。" }, 401);
+      }
+      this.remoteFail.delete(clientIp);
+      const token = randomHex(24);
+      const tokenHash = await sha256Hex(token);
+      const ttl = 86400;
+      this.oauthRecords.put(`rui:${tokenHash}`, { epoch: this.remoteUiEpoch }, ttl);
+      return jsonRes({ ok: true, token, ttl });
+    }
+
+    if (p === "/remote-ui/verify") {
+      const body = await request.json().catch(() => ({}));
+      const enabled = Boolean(this.remoteUiEnabled && ((this.remoteUiSalt && this.remoteUiHash) || this.remoteUiUsername));
+      const connected = this.state.getWebSockets().length > 0;
+      if (!enabled) return jsonRes({ ok: false, enabled: false, connected }, 403);
+      const token = String(body.token || "");
+      if (!token || token.length < 32) return jsonRes({ ok: false, enabled: true, connected }, 401);
+      const tokenHash = await sha256Hex(token);
+      const sess = this.oauthRecords.get(`rui:${tokenHash}`);
+      const ok = Boolean(sess && sess.epoch === this.remoteUiEpoch);
+      return jsonRes({ ok, enabled: true, connected }, ok ? 200 : 401);
+    }
+
+    if (p === "/remote-ui/logout") {
+      const body = await request.json().catch(() => ({}));
+      const token = String(body.token || "");
+      if (token && token.length >= 32) {
+        const tokenHash = await sha256Hex(token);
+        this.oauthRecords.take(`rui:${tokenHash}`);
+      }
+      return jsonRes({ ok: true });
+    }
+
+    if (p === "/remote-ui/proxy") {
+      const body = await request.json().catch(() => ({}));
+      if (!this.remoteUiEnabled || (!(this.remoteUiSalt && this.remoteUiHash) && !this.remoteUiUsername)) {
+        return jsonRes({ ok: false, error: "remote_ui_disabled" }, 403);
+      }
+      const token = String(body.token || "");
+      if (!token || token.length < 32) return jsonRes({ ok: false, error: "remote_unauthorized" }, 401);
+      const tokenHash = await sha256Hex(token);
+      const sess = this.oauthRecords.get(`rui:${tokenHash}`);
+      if (!sess || sess.epoch !== this.remoteUiEpoch) {
+        return jsonRes({ ok: false, error: "remote_unauthorized" }, 401);
+      }
+      const sockets = this.state.getWebSockets();
+      if (!sockets.length) {
+        return jsonRes({ ok: false, error: "agent_offline", message: "本机 mcp-hand 未在线，请先确认本地客户端已启动。" }, 503);
+      }
+      const id = ++this.seq;
+      const frame = JSON.stringify({
+        id,
+        type: "ui_http",
+        method: String(body.method || "GET").toUpperCase(),
+        path: String(body.path || "/"),
+        body: typeof body.body === "string" ? body.body : ""
+      });
+      const wait = new Promise((resolve) => this.pending.set(id, resolve));
+      for (const ws of sockets) {
+        try { ws.send(frame); } catch {}
+      }
+      const timeout = new Promise((resolve) => setTimeout(() => resolve({ ok: false, error: "timeout", message: "本机控制台响应超时" }), 15000));
+      const reply = await Promise.race([wait, timeout]);
+      this.pending.delete(id);
+      if (!reply || reply.type !== "ui_http_res") {
+        return jsonRes({ ok: false, error: reply?.error || "proxy_error", message: reply?.message || "本机控制台响应异常" }, 502);
+      }
+      return jsonRes({
+        ok: true,
+        status: Number(reply.status) || 200,
+        contentType: String(reply.contentType || "application/json; charset=utf-8"),
+        body: typeof reply.body === "string" ? reply.body : ""
+      });
+    }
+
     // 5. 每日单 IP 限流计数（免费 Qwen 审核渠道：默认每日 500 次）
+    //    内存累加、每满 20 次才落一次盘：限流本身是软限制，实例被回收最多丢 19 次计数。
     if (p === "/rate-check") {
       const limit = Math.max(Number(url.searchParams.get("limit")) || 500, 1);
-      const count = ((await this.state.storage.get("rl_count")) || 0) + 1;
+      const stored = (await this.state.storage.get("rl_count")) || 0;
+      const count = (this._rlCount != null ? this._rlCount : stored) + 1;
+      this._rlCount = count;
       if (count > limit) {
         return jsonRes({ ok: false, limited: true, count: count - 1, limit, remaining: 0 }, 429);
       }
-      await this.state.storage.put("rl_count", count);
+      if (count - stored >= 20) this.state.storage.put("rl_count", count).catch(() => {});
       return jsonRes({ ok: true, count, limit, remaining: Math.max(limit - count, 0) });
     }
 
@@ -369,23 +1073,40 @@ export class DeviceHub {
       return jsonRes({ ok: true, username, deviceId, agentKey, mcpToken, has2fa: account.has2fa, recoveryCodes });
     }
 
-    // OAuth /authorize 内部调用：按 deviceId 取该账号的 mcpToken（供签发访问凭证）。
-    // 只接受 deviceId 精确匹配；auth DO 本身已按用户名隔离，所以这里不再校验密码。
-    if (p === "/auth-get-mcp-token") {
+    if (p === "/auth-verify-password") {
       const body = await request.json().catch(() => ({}));
+      const password = String(body.password || "");
+      const deviceId = String(body.deviceId || "");
       const account = await this.state.storage.get("account");
-      if (!account || account.deviceId !== String(body.deviceId || "")) return jsonRes({ ok: false }, 404);
-      return jsonRes({ ok: true, mcpToken: account.mcpToken });
+      if (!account || !account.salt || !account.passHash || account.deviceId !== deviceId) {
+        return jsonRes({ ok: false }, 401);
+      }
+      const passHash = await sha256Hex(`${account.salt}:${password}`);
+      const ok = safeEqualHex(passHash, account.passHash);
+      return jsonRes({ ok }, ok ? 200 : 401);
     }
 
     if (p === "/auth-login") {
       const body = await request.json().catch(() => ({}));
       const password = String(body.password || "");
       const totpCode = String(body.totpCode || "").trim();
+      const clientIp = String(body._clientIp || "unknown").slice(0, 64);
+      const now = Date.now();
+      const rec = this.remoteFail.get(`login:${clientIp}`);
+      if (rec && rec.until > now) {
+        const retryAfter = Math.ceil((rec.until - now) / 1000);
+        return jsonRes({ ok: false, error: `登录失败次数过多，请 ${retryAfter} 秒后再试` }, 429);
+      }
+      const recordFail = () => {
+        const nextCount = (rec && rec.until <= now ? 0 : (rec?.count || 0)) + 1;
+        const lockMs = nextCount >= 5 ? 60000 : 0;
+        this.remoteFail.set(`login:${clientIp}`, { count: nextCount, until: lockMs ? now + lockMs : 0 });
+      };
       const account = await this.state.storage.get("account");
-      if (!account) return jsonRes({ ok: false, error: "账号不存在，请先注册" }, 404);
+      if (!account) { recordFail(); return jsonRes({ ok: false, error: "账号不存在，请先注册" }, 404); }
       const passHash = await sha256Hex(`${account.salt}:${password}`);
-      if (passHash !== account.passHash) {
+      if (!safeEqualHex(passHash, account.passHash)) {
+        recordFail();
         return jsonRes({ ok: false, error: "用户名或密码错误" }, 401);
       }
       if (account.has2fa && account.totpSecret) {
@@ -393,8 +1114,12 @@ export class DeviceHub {
           return jsonRes({ ok: false, need2fa: true, error: "该账号已开启 2FA，请输入 6 位动态验证码" }, 401);
         }
         const ok2fa = await verifyTotp(account.totpSecret, totpCode);
-        if (!ok2fa) return jsonRes({ ok: false, need2fa: true, error: "2FA 动态验证码错误或已过期" }, 401);
+        if (!ok2fa) {
+          recordFail();
+          return jsonRes({ ok: false, need2fa: true, error: "2FA 动态验证码错误或已过期" }, 401);
+        }
       }
+      this.remoteFail.delete(`login:${clientIp}`);
       return jsonRes({
         ok: true,
         username: account.username,
@@ -438,6 +1163,16 @@ export class DeviceHub {
 
     if (p === "/auth-recover") {
       const body = await request.json().catch(() => ({}));
+      const clientIp = String(body._clientIp || "unknown").slice(0, 64);
+      const now = Date.now();
+      const rec = this.remoteFail.get(`rec:${clientIp}`);
+      if (rec && rec.until > now) {
+        const retryAfter = Math.ceil((rec.until - now) / 1000);
+        return jsonRes({ ok: false, error: `恢复尝试次数过多，请 ${retryAfter} 秒后再试` }, 429);
+      }
+      const nextCount = (rec && rec.until <= now ? 0 : (rec?.count || 0)) + 1;
+      const lockMs = nextCount >= 5 ? 60000 : 0;
+      this.remoteFail.set(`rec:${clientIp}`, { count: nextCount, until: lockMs ? now + lockMs : 0 });
       const newPassword = String(body.newPassword || "");
       const recoveryCode = String(body.recoveryCode || "").trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
       const deviceId = String(body.deviceId || "").trim();
@@ -493,7 +1228,37 @@ export class DeviceHub {
     let msg;
     try { msg = JSON.parse(typeof message === "string" ? message : new TextDecoder().decode(message)); } catch { return; }
     if (msg && msg.type === "ping") {
-      try { ws.send(JSON.stringify({ type: "pong", ts: Date.now() })); } catch {}
+      this.reportAnonPresence(true);
+      try { ws.send(JSON.stringify({ type: "pong", ts: Date.now(), oauthLinks: Boolean(this.oauthLinkHash) })); } catch {}
+      return;
+    }
+    if (msg && msg.type === "remote_ui_sync") {
+      const enabled = msg.enabled === true;
+      const salt = typeof msg.salt === "string" && /^[0-9a-f]{16,64}$/i.test(msg.salt) ? msg.salt : "";
+      const hash = typeof msg.passwordHash === "string" && /^[0-9a-f]{64}$/i.test(msg.passwordHash) ? msg.passwordHash : "";
+      const username = typeof msg.username === "string" && /^[a-z0-9_-]{3,32}$/i.test(msg.username.trim()) ? msg.username.trim().toLowerCase() : "";
+      const effectiveEnabled = Boolean(enabled && ((salt && hash) || username));
+      const changed =
+        effectiveEnabled !== this.remoteUiEnabled ||
+        salt !== this.remoteUiSalt ||
+        hash !== this.remoteUiHash ||
+        username !== this.remoteUiUsername;
+      if (changed) {
+        if (!effectiveEnabled || hash !== this.remoteUiHash || salt !== this.remoteUiSalt || username !== this.remoteUiUsername) {
+          this.remoteUiEpoch = (Number(this.remoteUiEpoch) || 1) + 1;
+        }
+        this.remoteUiEnabled = effectiveEnabled;
+        this.remoteUiSalt = salt;
+        this.remoteUiHash = hash;
+        this.remoteUiUsername = username;
+        this.state.storage.put({
+          remote_ui_enabled: this.remoteUiEnabled,
+          remote_ui_salt: this.remoteUiSalt,
+          remote_ui_hash: this.remoteUiHash,
+          remote_ui_username: this.remoteUiUsername,
+          remote_ui_epoch: this.remoteUiEpoch
+        }).catch(() => {});
+      }
       return;
     }
     if (msg && msg.id != null && this.pending.has(msg.id)) {
@@ -503,8 +1268,14 @@ export class DeviceHub {
     }
   }
 
-  async webSocketClose() { this.lastSeen = Date.now(); }
-  async webSocketError() { this.lastSeen = Date.now(); }
+  async webSocketClose() {
+    this.lastSeen = Date.now();
+    if (this.state.getWebSockets().length === 0) this.reportAnonPresence(false);
+  }
+  async webSocketError() {
+    this.lastSeen = Date.now();
+    if (this.state.getWebSockets().length === 0) this.reportAnonPresence(false);
+  }
 }
 
 // ---------- Worker 入口 ----------
@@ -516,8 +1287,32 @@ export default {
 
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: withCors() });
 
+    const oauthResponse = await handleOAuth(request, url, env, jsonRes);
+    if (oauthResponse) return oauthResponse;
+
     if (p === "/health") {
       return jsonRes({ ok: true, name: SERVER_NAME, version: VERSION, protocol: PROTOCOL, multiTenant: true, ts: Date.now() });
+    }
+
+    // 控制台公告：内容来自环境变量 ANNOUNCE_JSON（JSON 字符串），改变量即全量生效，无需改代码
+    if (p === "/announcement" && request.method === "GET") {
+      let ann = {};
+      try { ann = JSON.parse(String(env?.ANNOUNCE_JSON || "{}")); } catch {}
+      return new Response(JSON.stringify(ann && typeof ann === "object" ? ann : {}), {
+        headers: withCors({ "content-type": "application/json; charset=utf-8", "cache-control": "no-store" }),
+      });
+    }
+
+    // 版本更新说明：内容来自环境变量 CHANGELOG_JSON（数组字符串），供控制台弹窗与本机 AI 转述
+    if (p === "/changelog" && request.method === "GET") {
+      let entries = [];
+      try {
+        const parsed = JSON.parse(String(env?.CHANGELOG_JSON || "[]"));
+        entries = Array.isArray(parsed) ? parsed : (Array.isArray(parsed && parsed.entries) ? parsed.entries : (parsed && parsed.version ? [parsed] : []));
+      } catch {}
+      return new Response(JSON.stringify({ entries }), {
+        headers: withCors({ "content-type": "application/json; charset=utf-8", "cache-control": "no-store" }),
+      });
     }
 
     // 免费审核渠道：优先 Google 双模型（gemini-decision-1 + flash-lite 二选一并行），整体失败自动切 Qwen 兜底
@@ -838,18 +1633,221 @@ export default {
         "/api/auth/recover": "/auth-recover",
         "/api/auth/recovery-codes": "/auth-recovery-codes"
       };
+      const clientIp = request.headers.get("CF-Connecting-IP") || request.headers.get("X-Forwarded-For")?.split(",")[0]?.trim() || "unknown";
       return stub.fetch(`https://hub${routeMap[p]}`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify(body)
+        body: JSON.stringify({ ...body, _clientIp: clientIp })
       });
     }
 
-    // 多租户路由：/u/<deviceId>/(agent|mcp|status)
-    const m = p.match(/^\/u\/([^/]+)\/(agent|mcp|status)$/);
-    if (m) {
-      const deviceId = m[1];
-      const action = m[2];
+    // 管理员后台：https://<host>/admin（仅统计匿名在线/活跃设备数与 Cloudflare 流量，不接触任何调用内容）
+    if (p === "/admin" || p === "/admin/" || p.startsWith("/admin/api/")) {
+      if (!env || !env.HUB) return jsonRes({ ok: false, error: "hub_unbound" }, 500);
+      const admStub = env.HUB.get(env.HUB.idFromName("admin:global"));
+      const isHttps = url.protocol === "https:";
+      const admCookie = parseCookie(request.headers.get("cookie") || "", "mcphand_admin");
+      const secHtml = { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-robots-tag": "noindex", "x-frame-options": "SAMEORIGIN" };
+
+      if (p === "/admin/api/login" && request.method === "POST") {
+        const body = await request.json().catch(() => ({}));
+        const clientIp = request.headers.get("CF-Connecting-IP") || request.headers.get("X-Forwarded-For")?.split(",")[0]?.trim() || "unknown";
+        const r = await admStub.fetch("https://hub/admin/login", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ username: String(body.username || ""), password: String(body.password || ""), clientIp })
+        });
+        const data = await r.json().catch(() => ({ ok: false, message: "登录失败" }));
+        if (!r.ok || !data.ok) return jsonRes({ ok: false, error: data.error || "login_failed", message: data.message || "登录失败" }, r.status);
+        const setCookie = `mcphand_admin=${data.token}; Path=/admin; HttpOnly; SameSite=Lax; Max-Age=${data.ttl || 86400}${isHttps ? "; Secure" : ""}`;
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", "set-cookie": setCookie }
+        });
+      }
+
+      if (p === "/admin/api/logout" && request.method === "POST") {
+        await admStub.fetch("https://hub/admin/logout", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ token: admCookie })
+        });
+        const clearCookie = `mcphand_admin=; Path=/admin; HttpOnly; SameSite=Lax; Max-Age=0${isHttps ? "; Secure" : ""}`;
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", "set-cookie": clearCookie }
+        });
+      }
+
+      if (p === "/admin/api/password" && request.method === "POST") {
+        const body = await request.json().catch(() => ({}));
+        const r = await admStub.fetch("https://hub/admin/change-password", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ token: admCookie, oldPassword: String(body.oldPassword || ""), newPassword: String(body.newPassword || "") })
+        });
+        const data = await r.json().catch(() => ({ ok: false, message: "修改失败" }));
+        if (!r.ok || !data.ok) return jsonRes({ ok: false, message: data.message || "修改失败" }, r.status);
+        const setCookie = `mcphand_admin=${data.token}; Path=/admin; HttpOnly; SameSite=Lax; Max-Age=${data.ttl || 86400}${isHttps ? "; Secure" : ""}`;
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", "set-cookie": setCookie }
+        });
+      }
+
+      if (p === "/admin/api/overview" && request.method === "GET") {
+        const vr = await admStub.fetch("https://hub/admin/verify", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ token: admCookie })
+        });
+        if (!vr.ok) return jsonRes({ ok: false, error: "unauthorized" }, 401);
+        const [usage, devMetrics] = await Promise.all([
+          fetchUsage(env),
+          admStub.fetch("https://hub/admin/metrics").then((r) => r.json()).catch(() => ({ online: 0, active24h: 0 }))
+        ]);
+        const w = (usage && usage.workers) || {};
+        const dobj = (usage && usage.durableObjects) || {};
+        const used = Math.max(
+          w.limit ? (w.requests / w.limit) * 100 : 0,
+          dobj.durationLimitGbS ? (dobj.durationGbS / dobj.durationLimitGbS) * 100 : 0
+        );
+        const remainingPercent = usage && usage.ok ? Math.max(0, Math.round(100 - used)) : null;
+        return jsonRes({
+          ok: true,
+          devices: { online: Number(devMetrics.online) || 0, active24h: Number(devMetrics.active24h) || 0 },
+          usage,
+          remainingPercent
+        });
+      }
+
+      if ((p === "/admin" || p === "/admin/") && request.method === "GET") {
+        const vr = await admStub.fetch("https://hub/admin/verify", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ token: admCookie })
+        });
+        const vd = await vr.json().catch(() => ({ ok: false }));
+        if (!vr.ok || !vd.ok) return new Response(buildAdminLoginPage(), { status: 200, headers: secHtml });
+        return new Response(buildAdminDashboardPage(vd.username || "MCJF", Boolean(vd.isDefaultPassword)), { status: 200, headers: secHtml });
+      }
+
+      return jsonRes({ ok: false, error: "not_found" }, 404);
+    }
+
+    // 多租户远程控制台：https://<host>/u/<deviceId>/ui（密码登录 + Cookie Session + WebSocket 代理）
+    const uiMatch = p.match(/^\/u\/([^/]+)\/ui(?:(\/.*))?$/);
+    if (uiMatch) {
+      const deviceId = uiMatch[1];
+      const subPath = uiMatch[2] || "/";
+      if (!validDeviceId(deviceId)) return jsonRes({ ok: false, error: "invalid_device_id" }, 400);
+      if (!env || !env.HUB) return jsonRes({ ok: false, error: "hub_unbound" }, 500);
+      const stub = env.HUB.get(env.HUB.idFromName(`u:${deviceId}`));
+      const basePath = `/u/${encodeURIComponent(deviceId)}/ui`;
+      const cookieName = `mcphand_rui_${deviceId.slice(0, 12).replace(/[^a-zA-Z0-9_-]/g, "")}`;
+      const isHttps = url.protocol === "https:";
+      const token = parseCookie(request.headers.get("cookie") || "", cookieName);
+
+      if (subPath === "/__auth/login" && request.method === "POST") {
+        const body = await request.json().catch(() => ({}));
+        const clientIp = request.headers.get("CF-Connecting-IP") || request.headers.get("X-Forwarded-For")?.split(",")[0]?.trim() || "unknown";
+        const r = await stub.fetch("https://hub/remote-ui/login", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ password: String(body.password || ""), deviceId, clientIp })
+        });
+        const data = await r.json().catch(() => ({ ok: false, message: "登录失败" }));
+        if (!r.ok || !data.ok) return jsonRes({ ok: false, error: data.error || "login_failed", message: data.message || "登录失败" }, r.status);
+        const setCookie = `${cookieName}=${data.token}; Path=${basePath}; HttpOnly; SameSite=Lax; Max-Age=${data.ttl || 86400}${isHttps ? "; Secure" : ""}`;
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", "set-cookie": setCookie }
+        });
+      }
+
+      if (subPath === "/__auth/logout" && request.method === "POST") {
+        await stub.fetch("https://hub/remote-ui/logout", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ token })
+        });
+        const clearCookie = `${cookieName}=; Path=${basePath}; HttpOnly; SameSite=Lax; Max-Age=0${isHttps ? "; Secure" : ""}`;
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", "set-cookie": clearCookie }
+        });
+      }
+
+      if (subPath.startsWith("/api/")) {
+        if (!["GET", "POST"].includes(request.method)) {
+          return jsonRes({ ok: false, error: "method_not_allowed" }, 405);
+        }
+        const rawBody = request.method === "POST" ? await request.text() : "";
+        if (rawBody.length > 500_000) return jsonRes({ ok: false, error: "body_too_large" }, 413);
+        const pr = await stub.fetch("https://hub/remote-ui/proxy", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ token, method: request.method, path: subPath + url.search, body: rawBody })
+        });
+        const pd = await pr.json().catch(() => ({ ok: false, error: "proxy_error" }));
+        if (!pr.ok || !pd.ok) return jsonRes(pd, pr.status);
+        return new Response(pd.body, {
+          status: pd.status || 200,
+          headers: { "content-type": pd.contentType || "application/json; charset=utf-8", "cache-control": "no-store", "x-robots-tag": "noindex" }
+        });
+      }
+
+      if (subPath === "/__app" && request.method === "GET") {
+        const pr = await stub.fetch("https://hub/remote-ui/proxy", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ token, method: "GET", path: "/" })
+        });
+        const pd = await pr.json().catch(() => ({ ok: false, message: "本机控制台响应异常" }));
+        if (!pr.ok || !pd.ok) return jsonRes(pd, pr.status);
+        const bodyText = typeof pd.body === "string" ? pd.body : "";
+        const byteLen = new TextEncoder().encode(bodyText).byteLength;
+        return new Response(bodyText, {
+          status: pd.status || 200,
+          headers: {
+            "content-type": "text/html; charset=utf-8",
+            "cache-control": "no-store",
+            "x-robots-tag": "noindex",
+            "x-frame-options": "SAMEORIGIN",
+            "x-remote-ui-bytes": String(byteLen)
+          }
+        });
+      }
+
+      if (request.method === "GET") {
+        const vr = await stub.fetch("https://hub/remote-ui/verify", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ token })
+        });
+        const vd = await vr.json().catch(() => ({ ok: false, enabled: false, connected: false }));
+        const secHeaders = { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-robots-tag": "noindex", "x-frame-options": "SAMEORIGIN" };
+        if (!vd.enabled) {
+          return new Response(buildRemoteStatusPage("未开启公网远程控制台", `设备 ${deviceId} 尚未开启远程控制台。请先在本机控制台「设置 → 远程操控」中开启并设置访问密码。`, false, basePath), { status: 403, headers: secHeaders });
+        }
+        if (!vr.ok || !vd.ok) {
+          return new Response(buildRemoteLoginPage(deviceId, basePath, vd.connected), { status: 200, headers: secHeaders });
+        }
+        if (!vd.connected) {
+          return new Response(buildRemoteStatusPage("本机 mcp-hand 未在线", `设备 ${deviceId} 当前未连接到中继，请确认本机已运行 mcp-hand 后刷新页面。`, true, basePath), { status: 503, headers: secHeaders });
+        }
+        return new Response(buildRemoteLoaderPage(deviceId, basePath), { status: 200, headers: secHeaders });
+      }
+
+      return jsonRes({ ok: false, error: "method_not_allowed" }, 405);
+    }
+
+    // 多租户设备路由，包括用量查询。
+    const resource = mcpResourcePath(p);
+    const m = p.match(/^\/u\/([^/]+)\/(agent|status|usage)$/);
+    if (resource || m) {
+      const deviceId = resource ? resource.deviceId : m[1];
+      const action = resource ? "mcp" : m[2];
       if (!validDeviceId(deviceId)) return jsonRes({ ok: false, error: "invalid_device_id" }, 400);
       if (!env || !env.HUB) return jsonRes({ ok: false, error: "hub_unbound" }, 500);
       const stub = env.HUB.get(env.HUB.idFromName(`u:${deviceId}`));
@@ -860,24 +1858,67 @@ export default {
         }
         const fwd = new URL(request.url);
         fwd.pathname = "/agent";
+        fwd.searchParams.set("anon_hash", (await sha256Hex(`anon:${deviceId}`)).slice(0, 16));
         return stub.fetch(new Request(fwd.toString(), request));
       }
       if (action === "status") {
-        return stub.fetch("https://hub/status");
+        // /status 是轮询热点：Worker 层缓存 5 秒，避免每个轮询都拉起一次 DO
+        const cacheKey = new Request(`https://cache.internal/status/${deviceId}`);
+        const cache = caches.default;
+        const hit = await cache.match(cacheKey);
+        if (hit) return hit;
+        const res = await stub.fetch("https://hub/status");
+        const out = new Response(res.body, res);
+        out.headers.set("cache-control", "public, max-age=5");
+        await cache.put(cacheKey, out.clone());
+        return out;
+      }
+      if (action === "usage") {
+        const token = url.searchParams.get("token") || (request.headers.get("authorization") || "").match(/^Bearer\s+(.+)$/i)?.[1] || "";
+        const authRes = await stub.fetch("https://hub/verify-mcp", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ token }) });
+        if (!authRes.ok) return jsonRes({ ok: false, error: "unauthorized" }, 401);
+        const owner = String(env.OWNER_DEVICE_ID || "").trim();
+        const isOwner = !owner || deviceId === owner;
+        const u = await fetchUsage(env);
+        if (isOwner) return jsonRes({ ...u, scope: "owner" });
+        // 普通用户：只告诉还剩多少，不暴露账号明细，也不做单人限额
+        const w = (u && u.workers) || {};
+        const dobj = (u && u.durableObjects) || {};
+        const used = Math.max(
+          w.limit ? (w.requests / w.limit) * 100 : 0,
+          dobj.durationLimitGbS ? (dobj.durationGbS / dobj.durationLimitGbS) * 100 : 0
+        );
+        const remaining = u && u.ok ? Math.max(0, Math.round(100 - used)) : null;
+        return jsonRes({
+          ok: true,
+          scope: "public",
+          remainingPercent: remaining,
+          shared: true,
+          note: "本站所有用户共用同一份额度，不会对单个用户限额，也不会因为你用得多就把你断开；真到紧张的时候是大家一起变慢。"
+        });
       }
       if (action === "mcp") {
-        // OAuth 发现元数据（RFC 9728 路径插入式 + 根路径两种变体，Gemini 两种都会查）
-        // 注意：这段在 /u/<deviceId>/mcp 匹配之后，所以 well-known 得在更前面处理，见下方
         // HEAD：Gemini「验证网址」步骤探测，必须 200
         if (request.method === "HEAD") {
           return new Response(null, { status: 200, headers: withCors({ "content-type": "application/json", "cache-control": "no-store" }) });
         }
+        if (!["GET", "POST", "DELETE"].includes(request.method)) {
+          return new Response(null, { status: 405, headers: withCors({ allow: "GET, POST, DELETE, OPTIONS" }) });
+        }
+        const bearer = (request.headers.get("authorization") || "").match(/^Bearer\s+(.+)$/i)?.[1];
+        const token = bearer || url.searchParams.get("token") || "";
+        const authRes = await stub.fetch("https://hub/verify-mcp", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ token, bearer: Boolean(bearer), origin: url.origin })
+        });
+        if (!authRes.ok) return jsonRes(
+          { jsonrpc: "2.0", id: null, error: { code: -32001, message: "Unauthorized MCP token" } }, 401,
+          { "www-authenticate": `Bearer resource_metadata="${resourceMetadataUrl(url)}", scope="mcp"${token ? ', error="invalid_token"' : ""}` }
+        );
         // GET：MCP Streamable HTTP 的 SSE 服务器→客户端通道。本服务不主动推消息，
         // 回一条 keepalive 长连流，避免把 GET 当必经步骤的客户端看到 405。
         if (request.method === "GET") {
-          const token = url.searchParams.get("token") || (request.headers.get("authorization") || "").match(/^Bearer\s+(.+)$/i)?.[1] || "";
-          const authRes = await stub.fetch("https://hub/verify-mcp", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ token }) });
-          if (!authRes.ok) return jsonRes({ jsonrpc: "2.0", id: null, error: { code: -32001, message: "Unauthorized MCP token" } }, 401);
           const stream = new ReadableStream({
             start(controller) {
               const enc = new TextEncoder();
@@ -893,101 +1934,15 @@ export default {
           // 会话终止：无服务端会话概念，直接认可
           return new Response(null, { status: 204, headers: withCors({ allow: "GET, POST, DELETE, OPTIONS" }) });
         }
-        if (request.method !== "POST") return new Response(null, { status: 405, headers: withCors({ allow: "GET, POST, DELETE, OPTIONS" }) });
-        const bearer = (request.headers.get("authorization") || "").match(/^Bearer\s+(.+)$/i)?.[1] || "";
-        const token = url.searchParams.get("token") || bearer;
-        return handleMcpForHub(request, stub, token);
+        return handleMcpForHub(request, stub, env);
       }
     }
 
-    // ---- OAuth（RFC 6749 + RFC 9728）：满足 Gemini 等远程 MCP 客户端的授权流程 ----
-    // 资源标识是 /u/<deviceId>/mcp，授权服务器就是本域。
-    const oauthResourceMatch = p.match(/^\/\.well-known\/oauth-protected-resource(\/u\/[^/]+\/mcp)?$/);
-    if (oauthResourceMatch) {
-      const resPath = oauthResourceMatch[1] || "/u/<deviceId>/mcp";
-      return jsonRes({ resource: `https://${url.host}${resPath}`, authorization_servers: [`https://${url.host}`], scopes_supported: ["mcp"], bearer_methods_supported: ["header", "query"] }, 200, { "cache-control": "no-store" });
-    }
-    if (p === "/.well-known/oauth-authorization-server" || p === "/.well-known/oauth-authorization-server/mcp" || p === "/.well-known/openid-configuration") {
-      return jsonRes({
-        issuer: `https://${url.host}`,
-        authorization_endpoint: `https://${url.host}/authorize`,
-        token_endpoint: `https://${url.host}/token`,
-        registration_endpoint: `https://${url.host}/register`,
-        response_types_supported: ["code"],
-        grant_types_supported: ["authorization_code"],
-        code_challenge_methods_supported: ["S256", "plain"],
-        token_endpoint_auth_methods_supported: ["none"],
-        scopes_supported: ["mcp"]
-      }, 200, { "cache-control": "no-store" });
-    }
-    if (p === "/register" && request.method === "POST") {
-      let body = {};
-      try { body = await request.json(); } catch {}
-      return jsonRes({
-        client_id: body.client_id || "probe-client",
-        client_secret: "",
-        redirect_uris: Array.isArray(body.redirect_uris) ? body.redirect_uris : [],
-        grant_types: ["authorization_code"],
-        response_types: ["code"],
-        token_endpoint_auth_method: "none"
-      }, 201);
-    }
-    if (p === "/authorize") {
-      const redirect = url.searchParams.get("redirect_uri") || "";
-      const state = url.searchParams.get("state") || "";
-      // resource 参数告诉我们用户要挂哪台设备：https://host/u/<deviceId>/mcp?token=<t>
-      const resource = url.searchParams.get("resource") || "";
-      const rm = resource.match(/\/u\/([^/]+)\/mcp/);
-      const deviceId = rm ? rm[1] : "";
-      const rtoken = (resource.match(/[?&]token=([^&]+)/) || [])[1] || "";
-      if (!/^https:\/\//i.test(redirect)) return new Response("bad redirect_uri", { status: 400 });
-      if (!deviceId) return new Response("authorize 需要 resource 参数指向 /u/<deviceId>/mcp", { status: 400 });
-      const target = new URL(redirect);
-      // Gemini 发 /authorize 时 resource 不带 ?token=。按优先级找 token：
-      //   1) resource 里自带（自托管模式，用户手填的链接保留了 token）
-      //   2) deviceId 是注册账号的房间（格式 <username>-<hex4>），去 auth:<username> DO 取明文 mcpToken
-      //      安全边界：deviceId 随机、房间必须已被 daemon 认领（claimed），且 auth DO 只认精确用户名
-      let token = rtoken;
-      if (!token && env && env.HUB && validDeviceId(deviceId)) {
-        const dm = deviceId.match(/^(.{3,20})-[0-9a-f]{8}$/);
-        if (dm) {
-          const uname = dm[1].toLowerCase();
-          const authStub = env.HUB.get(env.HUB.idFromName(`auth:${uname}`));
-          const accRes = await authStub.fetch("https://hub/auth-get-mcp-token", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ deviceId })
-          });
-          if (accRes.ok) {
-            const acc = await accRes.json().catch(() => ({}));
-            if (acc.ok && acc.mcpToken) token = acc.mcpToken;
-          }
-        }
-      }
-      if (!token) return new Response("authorize: 该设备未注册账号且 resource 未带 token，无法签发访问凭证", { status: 400 });
-      // code 里编码 deviceId + token + 过期时间（token 由 /token 阶段解出发给客户端）
-      const code = btoa(JSON.stringify({ d: deviceId, t: token, exp: Date.now() + 600000 })).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-      target.searchParams.set("code", code);
-      if (state) target.searchParams.set("state", state);
-      return new Response(null, { status: 302, headers: { location: target.toString(), "cache-control": "no-store" } });
-    }
-    if (p === "/token" && request.method === "POST") {
-      const form = await request.text();
-      const params = new URLSearchParams(form);
-      let code = params.get("code") || "";
-      try { code = new URLSearchParams(code).get("code") || code; } catch {}
-      let decoded = {};
-      try { decoded = JSON.parse(atob(code.replace(/-/g, "+").replace(/_/g, "/"))); } catch {}
-      if (!decoded.d || !decoded.t || !decoded.exp || decoded.exp < Date.now()) return jsonRes({ error: "invalid_grant", error_description: "code 无效或已过期" }, 400);
-      return jsonRes({ access_token: decoded.t, token_type: "Bearer", expires_in: 31536000, scope: "mcp" }, 200, { "cache-control": "no-store" });
-    }
-
-    // 首页说明
+    // 首页产品介绍页
     if (p === "/" || p === "") {
-      return new Response(
-        `<!doctype html><meta charset="utf-8"><title>mcp-hand Relay</title><body style="font-family:system-ui;max-width:680px;margin:48px auto;padding:0 20px;line-height:1.8"><h1>mcp-hand · 多租户 MCP 中继</h1><p>本服务为多设备隔离的轻量 WebSocket ↔ MCP 转发中继，不保存任何用户文件或 API Key。</p><p>在本地运行 <code>node client/daemon.mjs</code> 即可自动生成专属 <code>deviceId</code> 与 MCP 绑定链接。</p></body>`,
-        { headers: { "content-type": "text/html; charset=utf-8" } }
-      );
+      return new Response(buildLandingPage(), {
+        headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=300" }
+      });
     }
 
     return jsonRes({ ok: false, error: "not_found" }, 404);

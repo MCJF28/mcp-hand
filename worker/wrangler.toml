@@ -36,3 +36,6 @@ INTERN_BIG_MODEL = "Atria-Dawn"
 # 决策模型实测 0.3s 级别，给 8 秒足够；大模型给 15 秒
 INTERN_SMALL_TIMEOUT_MS = "8000"
 INTERN_BIG_TIMEOUT_MS = "15000"
+# 用量统计账户与站长设备 ID（非密钥，写在这里防止 deploy 对账清掉）
+CF_ACCOUNT_ID = "153f7987976ba5614769184796212547"
+OWNER_DEVICE_ID = "mcjf-989cd18f"

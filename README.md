@@ -60,6 +60,8 @@ mcp-hand/
 ### 4. 绑定到 MCP 客户端
 在控制台顶部复制你的专属 MCP 地址并粘贴到支持远程 Streamable HTTP / SSE MCP 的客户端（如 Gemini、Claude、Cursor 等）中即可开始使用；若需轮换凭证，可在设置中一键重置 Token。
 
+专属 MCP 地址包含访问凭证，请只粘贴到你信任的客户端。中继支持新版 OAuth 时，控制台会自动生成兼容 OAuth 的专属地址，接入步骤相同。如 Gemini 需要重新授权，请从控制台重新复制当前地址。
+
 ## 内置 23 个 MCP 工具一览
 
 - **文件与搜索（7）**：`fs_list`、`fs_read`、`fs_write`、`fs_edit`、`fs_delete`、`fs_image`、`ws_grep`
