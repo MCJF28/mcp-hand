@@ -21,7 +21,8 @@ const CUSTOM_MIRROR = String(process.env.HAND_UPDATE_MIRROR || "").trim().replac
 const RAW_BASES = [
   ...(CUSTOM_MIRROR ? [`${CUSTOM_MIRROR}/`] : []),
   `https://raw.githubusercontent.com/${REPO}/${BRANCH}/`,
-  `https://cdn.jsdelivr.net/gh/${REPO}@${BRANCH}/`
+  `https://cdn.jsdelivr.net/gh/${REPO}@${BRANCH}/`,
+  `https://gh-proxy.com/https://raw.githubusercontent.com/${REPO}/${BRANCH}/`
 ];
 /** 需要同步的文件；hand.config.json / .hand / .runtime / node_modules 永远不动 */
 const FILES = [
