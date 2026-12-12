@@ -1,6 +1,6 @@
 {
   "name": "mcp-hand",
-  "version": "1.0.10",
+  "version": "1.0.12",
   "description": "Universal multi-tenant local MCP bridge with BYOK AI auto-review (OpenAI-compatible & Google AI Studio) and self-hostable Cloudflare Worker relay.",
   "type": "module",
   "engines": {
@@ -8,7 +8,7 @@
   },
   "scripts": {
     "start": "node client/daemon.mjs",
-    "check": "node --check worker/worker.mjs && node --check worker/oauth.mjs && node --check client/reviewer.mjs && node --check client/review-engine.mjs && node --check client/daemon.mjs",
+    "check": "node --check worker/worker.mjs && node --check worker/oauth.mjs && node --check worker/admin.mjs && node --check client/reviewer.mjs && node --check client/review-engine.mjs && node --check client/daemon.mjs",
     "deploy:worker": "npx wrangler deploy -c worker/wrangler.toml"
   },
   "license": "MIT"

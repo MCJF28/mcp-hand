@@ -1,0 +1,43 @@
+// >>> mcp-hand-local-patch:update-guard
+const UPDATE_STATE_FILE = path.join(ROOT_DIR, ".update-state.json");
+function readUpdateState() {
+  try { return JSON.parse(fs.readFileSync(UPDATE_STATE_FILE, "utf8")); } catch { return {}; }
+}
+function readRemoteVersion() { return String(readUpdateState().remoteVersion || ""); }
+function vcmp(a, b) {
+  const x = String(a || "").split(".").map((n) => parseInt(n, 10) || 0);
+  const y = String(b || "").split(".").map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(x.length, y.length); i++) { const d = (x[i] || 0) - (y[i] || 0); if (d) return d > 0 ? 1 : -1; }
+  return 0;
+}
+function latestChangelog(latest) {
+  const entries = Array.isArray(readUpdateState().changelog) ? readUpdateState().changelog : [];
+  const hit = entries.find((e) => e && String(e.version) === String(latest));
+  if (hit && Array.isArray(hit.notes) && hit.notes.length) return hit.notes.slice(0, 12).map(String);
+  return [];
+}
+function updateInfo() {
+  const latest = readRemoteVersion();
+  const notes = latestChangelog(latest);
+  const avail = !!(latest && vcmp(latest, VERSION) > 0);
+  return {
+    latest_version: latest,
+    update_available: avail,
+    latest_changelog: notes,
+    update_reason: avail
+      ? `${notes.length ? "本次更新包含：" + notes.join("；") + "。" : ""}请提示用户有新版本（${VERSION} → ${latest}），把更新原因说清楚，并询问是否更新；用户可以拒绝，不要自行执行更新。`
+      : `本机已是最新（${VERSION}）。`
+  };
+}
+let updateApplying = false;
+function restartSelf() {
+  try { uiServer.close(); } catch {}
+  try {
+    const child = spawn(process.execPath, [process.argv[1], ...process.argv.slice(2)], {
+      cwd: process.cwd(), detached: true, stdio: "ignore", env: process.env
+    });
+    child.unref();
+  } catch {}
+  setTimeout(() => { try { process.exit(0); } catch {} }, 400);
+}
+// <<< mcp-hand-local-patch:update-guard

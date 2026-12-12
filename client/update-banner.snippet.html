@@ -1,0 +1,430 @@
+<!-- >>> mcp-hand-local-patch:update-banner (managed by updater.mjs, safe to keep) -->
+<script id="mh-update-banner">
+(function () {
+  var LS_IGN = 'mh_ignore_version';
+  var LS_ANN = 'mh_seen_announcement';
+  var SS_SNOOZE = 'mh_snooze_version';
+  var RELAY = 'https://gemini.mcjf.site';
+  var SOURCES = [
+    'https://gh-proxy.com/https://raw.githubusercontent.com/MCJF28/mcp-hand/main/',
+    'https://cdn.jsdelivr.net/gh/MCJF28/mcp-hand@main/',
+    'https://raw.githubusercontent.com/MCJF28/mcp-hand/main/'
+  ];
+  function ls(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+  function lsset(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+  function ss(k) { try { return sessionStorage.getItem(k); } catch (e) { return null; } }
+  function ssset(k, v) { try { sessionStorage.setItem(k, v); } catch (e) {} }
+  function cmp(a, b) {
+    var x = String(a || '').split('.').map(function (n) { return parseInt(n, 10) || 0; });
+    var y = String(b || '').split('.').map(function (n) { return parseInt(n, 10) || 0; });
+    for (var i = 0; i < Math.max(x.length, y.length); i++) {
+      var d = (x[i] || 0) - (y[i] || 0);
+      if (d) return d > 0 ? 1 : -1;
+    }
+    return 0;
+  }
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  async function pull(p) {
+    for (var i = 0; i < SOURCES.length; i++) {
+      try {
+        var r = await fetch(SOURCES[i] + p, { cache: 'no-store' });
+        if (r.ok) return await r.text();
+      } catch (e) {}
+    }
+    return null;
+  }
+  async function pullNotes() {
+    try {
+      var r = await fetch(RELAY + '/changelog', { cache: 'no-store' });
+      if (r.ok) {
+        var j = await r.json();
+        var list = Array.isArray(j) ? j : (j && j.entries) || [];
+        if (list.length) return list;
+      }
+    } catch (e) {}
+    var raw = await pull('CHANGELOG.json');
+    if (!raw) return [];
+    try { var k = JSON.parse(raw); return Array.isArray(k) ? k : (k.entries || []); } catch (e) { return []; }
+  }
+  async function pullAnn() {
+    try {
+      var r = await fetch(RELAY + '/announcement', { cache: 'no-store' });
+      if (r.ok) { var j = await r.json(); if (j && j.text) return j; }
+    } catch (e) {}
+    var raw = await pull('announcement.json');
+    if (!raw) return null;
+    try { return JSON.parse(raw); } catch (e) { return null; }
+  }
+  async function getLocal() {
+    try {
+      var r = await fetch('/api/state', { cache: 'no-store' });
+      var j = await r.json();
+      return j && j.version ? String(j.version) : '';
+    } catch (e) { return ''; }
+  }
+
+  /* ---------- 视觉：与页面浅色卡片风格一致 ---------- */
+  var CSS = [
+    '.mhub-layer{position:fixed;inset:0;z-index:2147483000;display:flex;align-items:center;justify-content:center;padding:24px;background:rgba(22,27,46,.46);backdrop-filter:blur(5px);-webkit-backdrop-filter:blur(5px);animation:mhFade .18s ease-out}',
+    '@keyframes mhFade{from{opacity:0}to{opacity:1}}',
+    '@keyframes mhPop{from{opacity:0;transform:translateY(10px) scale(.985)}to{opacity:1;transform:none}}',
+    '.mhub-card{width:min(560px,100%);max-height:calc(100vh - 48px);overflow:auto;background:#fff;border-radius:20px;padding:26px 26px 20px;box-shadow:0 40px 90px -36px rgba(24,32,64,.5),0 2px 12px -6px rgba(24,32,64,.12);animation:mhPop .2s ease-out;font-family:"PingFang SC","Microsoft YaHei",system-ui,-apple-system,sans-serif;color:#161b2e}',
+    '.mhub-eyebrow{display:inline-flex;align-items:center;gap:7px;font-size:12px;letter-spacing:.04em;color:#4f5ef7;background:rgba(79,94,247,.10);border-radius:999px;padding:4px 11px;margin-bottom:14px;font-weight:600}',
+    '.mhub-eyebrow i{width:6px;height:6px;border-radius:50%;background:#4f5ef7;display:block}',
+    '.mhub-title{font-size:19px;font-weight:700;line-height:1.45;margin-bottom:8px}',
+    '.mhub-sub{font-size:13.5px;line-height:1.75;color:#64708a}',
+    '.mhub-vers{display:flex;align-items:center;gap:10px;margin:16px 0 6px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:13px}',
+    '.mhub-vers b{background:rgba(79,94,247,.10);color:#4f5ef7;border-radius:8px;padding:3px 10px;font-weight:600}',
+    '.mhub-vers span{color:#93a0ba}',
+    '.mhub-notes{margin:14px 0 4px;padding:14px 16px;background:#f5f7fc;border:1px solid rgba(99,115,160,.14);border-radius:12px}',
+    '.mhub-notes h5{font-size:12px;color:#64708a;font-weight:600;letter-spacing:.03em;margin-bottom:8px}',
+    '.mhub-notes ul{margin:0;padding-left:16px}',
+    '.mhub-notes li{font-size:13px;line-height:1.85;color:#3a4460}',
+    '.mhub-body{font-size:13.5px;line-height:1.85;color:#3a4460;white-space:pre-wrap;margin-top:6px}',
+    '.mhub-foot{display:flex;align-items:center;gap:10px;margin-top:20px;flex-wrap:wrap}',
+    '.mhub-btn{font:inherit;font-size:13.5px;font-weight:600;border-radius:11px;padding:9px 18px;cursor:pointer;border:1px solid transparent;transition:.16s}',
+    '.mhub-btn.primary{background:#4f5ef7;color:#fff;box-shadow:0 10px 22px -14px rgba(79,94,247,.9)}',
+    '.mhub-btn.primary:hover{background:#3f4ee8}',
+    '.mhub-btn.primary:disabled{background:#9aa4c9;cursor:not-allowed;box-shadow:none}',
+    '.mhub-btn.ghost{background:#fff;color:#3a4460;border-color:rgba(99,115,160,.24)}',
+    '.mhub-btn.ghost:hover{border-color:rgba(99,115,160,.46)}',
+    '.mhub-btn.link{background:none;border:none;color:#93a0ba;padding:9px 4px;font-weight:500}',
+    '.mhub-btn.link:hover{color:#64708a}',
+    '.mhub-status{font-size:12.5px;color:#64708a;margin-left:auto}',
+    '.mhub-status.err{color:#dc2626}',
+    '.mhq-holder{width:100%}',
+    '.mhq{padding:22px!important;border-radius:18px!important}',
+    '.mhq-head{align-items:flex-start!important;justify-content:space-between!important;gap:16px!important}',
+    '.mhq-title{font-size:17px!important;color:#17213b}',
+    '.mhq-sub{margin-top:5px;font-size:12px!important;color:#66738a!important}',
+    '.mhq-refresh{border:1px solid #d8def0;background:#fff;color:#4251c7;border-radius:10px;padding:8px 15px;font-weight:600;cursor:pointer}',
+    '.mhq-refresh:hover{background:#f3f5ff}',
+    '.mhq-content.error,.mhq-content.pending{padding:14px 16px;border-radius:12px;background:#fff8ed;color:#78511a;line-height:1.6;font-size:13px}',
+    '.mhq-content.pending{background:#f5f7fc;color:#66738a}',
+    '.mhq-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px}',
+    '.mhq-metric{padding:15px 16px;border:1px solid #e6e9f1;border-radius:12px;background:#f8f9fc}',
+    '.mhq-metric span,.mhq-metric small{display:block;color:#66738a;font-size:12px}',
+    '.mhq-metric strong{display:block;margin:8px 0 4px;color:#18253b;font-size:23px;line-height:1.2;font-variant-numeric:tabular-nums}',
+    '.mhq-note{color:#66738a!important;font-size:12px!important}',
+    '.mhq-note a{color:#4456d8;text-decoration:none}',
+
+    '.mhq{background:#fff;border:1px solid rgba(99,115,160,.14);border-radius:16px;padding:15px 18px 13px;margin:0;box-shadow:0 18px 42px -24px rgba(30,41,90,.22),0 2px 10px -4px rgba(30,41,90,.06);font-family:"PingFang SC","Microsoft YaHei",system-ui,-apple-system,sans-serif;color:#161b2e}',
+    '.mhq-head{display:flex;align-items:center;gap:9px;margin-bottom:12px}',
+    '.mhq-title{font-size:13px;font-weight:700}',
+    '.mhq-sub{font-size:11.5px;color:#93a0ba}',
+    '.mhq-badge{margin-left:auto;font-size:11.5px;font-weight:600;border-radius:999px;padding:3px 10px}',
+    '.mhq-badge.ok{color:#15803d;background:rgba(34,197,94,.12)}',
+    '.mhq-badge.warn{color:#b45309;background:rgba(245,158,11,.14)}',
+    '.mhq-badge.bad{color:#dc2626;background:rgba(239,68,68,.12)}',
+    '.mhq-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:16px}',
+    '.mhq-name{font-size:11.5px;color:#64708a;margin-bottom:4px}',
+    '.mhq-val{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:14.5px;font-weight:600;letter-spacing:-.01em}',
+    '.mhq-val i{font-style:normal;color:#93a0ba;font-weight:500;font-size:11.5px}',
+    '.mhq-bar{height:10px;border-radius:999px;background:#e6ebf5;margin-top:10px;overflow:hidden}',
+    '.mhq-bar.sm{height:7px;margin-top:8px}',
+    '.mhq-fill{height:100%;border-radius:999px;background:linear-gradient(90deg,#3b82f6,#22c55e);transition:width .45s ease}',
+    '.mhq-fill.warn{background:linear-gradient(90deg,#f59e0b,#fbbf24)}',
+    '.mhq-fill.bad{background:linear-gradient(90deg,#ef4444,#f87171)}',
+    '.mhq-fill.used-ok{background:linear-gradient(90deg,#4f5ef7,#6366f1)}',
+    '.mhq-bar-box{padding:14px 16px;border:1px solid #e6e9f1;border-radius:12px;background:#f8f9fc}',
+    '.mhq-bar-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px}',
+    '.mhq-bar-label{font-size:13px;font-weight:650;color:#18253b}',
+    '.mhq-bar-val{font-size:18px;font-weight:800;font-variant-numeric:tabular-nums;color:#15803d}',
+    '.mhq-bar-val.warn{color:#b45309}',
+    '.mhq-bar-val.bad{color:#dc2626}',
+    '.mhq-bar-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:8px;font-size:12px;color:#66738a}',
+    '.mhq-note{font-size:11.5px;color:#93a0ba;line-height:1.7;margin-top:11px}'
+  ].join('');
+  function injectCss() {
+    if (document.getElementById('mhub-css')) return;
+    var st = document.createElement('style');
+    st.id = 'mhub-css';
+    st.textContent = CSS;
+    document.head.appendChild(st);
+  }
+  function layer() {
+    injectCss();
+    var old = document.querySelector('.mhub-layer');
+    if (old) old.remove();
+    var l = document.createElement('div');
+    l.className = 'mhub-layer';
+    document.body.appendChild(l);
+    return l;
+  }
+  function card(l) {
+    var c = document.createElement('div');
+    c.className = 'mhub-card';
+    l.appendChild(c);
+    return c;
+  }
+  function btn(cls, text, fn) {
+    var b = document.createElement('button');
+    b.className = 'mhub-btn ' + cls;
+    b.textContent = text;
+    if (fn) b.addEventListener('click', fn);
+    return b;
+  }
+
+  /* ---------- 更新弹窗 ---------- */
+  function showUpdate(local, remote, entries) {
+    var l = layer();
+    var c = card(l);
+    var eb = document.createElement('div');
+    eb.className = 'mhub-eyebrow';
+    eb.innerHTML = '<i></i>版本更新';
+    c.appendChild(eb);
+
+    var t = document.createElement('div');
+    t.className = 'mhub-title';
+    t.textContent = '检测到新版本 ' + remote;
+    c.appendChild(t);
+
+    var v = document.createElement('div');
+    v.className = 'mhub-vers';
+    v.innerHTML = '<b>' + (local || '?') + '</b><span>→</span><b>' + remote + '</b>';
+    c.appendChild(v);
+
+    var sub = document.createElement('div');
+    sub.className = 'mhub-sub';
+    sub.textContent = '建议更新到最新版，修掉的问题和新功能都在里面。点一下就会自动下载并重启控制台，也可以选择继续用当前版本。';
+    c.appendChild(sub);
+
+    var all = [];
+    (entries || []).forEach(function (e) {
+      if (e && e.version && cmp(e.version, local) > 0) {
+        (e.notes || []).forEach(function (n) { all.push(n); });
+      }
+    });
+    if (all.length) {
+      var box = document.createElement('div');
+      box.className = 'mhub-notes';
+      var h = document.createElement('h5');
+      h.textContent = '这次更新了什么';
+      box.appendChild(h);
+      var ul = document.createElement('ul');
+      all.slice(0, 12).forEach(function (n) {
+        var li = document.createElement('li');
+        li.textContent = n;
+        ul.appendChild(li);
+      });
+      box.appendChild(ul);
+      c.appendChild(box);
+    }
+
+    var foot = document.createElement('div');
+    foot.className = 'mhub-foot';
+    var go = btn('primary', '立即更新', async function () {
+      go.disabled = true;
+      later.disabled = true;
+      go.textContent = '正在更新…';
+      var st = foot.querySelector('.mhub-status') || document.createElement('div');
+      st.className = 'mhub-status';
+      st.textContent = '正在下载新版本';
+      if (!st.parentNode) foot.appendChild(st);
+      try {
+        var r = await fetch('/api/update/apply', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+        var j = await r.json();
+        if (j && j.ok) {
+          st.textContent = '已更新，正在重启控制台…';
+          go.textContent = '重启中…';
+          var done = false;
+          for (var i = 0; i < 90; i++) {
+            await sleep(1000);
+            try {
+              var s = await fetch('/api/state', { cache: 'no-store' });
+              var sj = await s.json();
+              if (sj && sj.version && sj.version !== local) { done = true; break; }
+            } catch (e) {}
+          }
+          if (done) {
+            st.textContent = '已更新到 ' + remote + '，正在刷新页面';
+            await sleep(600);
+            location.reload();
+          } else {
+            st.className = 'mhub-status err';
+            st.textContent = '更新完成但控制台没自动重启，请关闭窗口重新打开 start.cmd';
+            go.textContent = '已更新';
+          }
+        } else {
+          st.className = 'mhub-status err';
+          st.textContent = (j && j.reason === 'already_latest')
+            ? '更新检查显示文件已是最新，请重新打开控制台确认当前版本'
+            : '更新失败：' + ((j && j.reason) || '未知原因') + '，可关闭窗口重新打开试试';
+          go.disabled = false;
+          later.disabled = false;
+          go.textContent = '重试';
+        }
+      } catch (e) {
+        st.className = 'mhub-status err';
+        st.textContent = '更新失败：' + e.message;
+        go.disabled = false;
+        go.textContent = '重试';
+      }
+    });
+    var later = btn('ghost', '以后再说', function () {
+      ssset(SS_SNOOZE, remote);
+      l.remove();
+    });
+    var skip = btn('link', '忽略这个版本', function () {
+      lsset(LS_IGN, remote);
+      l.remove();
+    });
+    foot.appendChild(go);
+    foot.appendChild(later);
+    foot.appendChild(skip);
+    c.appendChild(foot);
+  }
+
+  /* ---------- 公告弹窗 ---------- */
+  function showAnn(ann) {
+    var id = String(ann.id || String(ann.text).slice(0, 24));
+    var l = layer();
+    var c = card(l);
+    var eb = document.createElement('div');
+    eb.className = 'mhub-eyebrow';
+    eb.innerHTML = '<i></i>公告';
+    c.appendChild(eb);
+    var t = document.createElement('div');
+    t.className = 'mhub-title';
+    t.textContent = ann.title || '公告';
+    c.appendChild(t);
+    var b = document.createElement('div');
+    b.className = 'mhub-body';
+    b.textContent = ann.text;
+    c.appendChild(b);
+    var foot = document.createElement('div');
+    foot.className = 'mhub-foot';
+    foot.appendChild(btn('primary', '知道了', function () {
+      lsset(LS_ANN, id);
+      l.remove();
+    }));
+    c.appendChild(foot);
+  }
+
+  /* ---------- 本站今日额度条 ---------- */
+  var quotaData = null;
+  var quotaAt = 0;
+  function fmt(n) { return Number(n || 0).toLocaleString('en-US'); }
+  function pct(a, b) { return b > 0 ? Math.min(100, (a / b) * 100) : 0; }
+  function usedColor(p) { return p >= 90 ? '#dc2626' : (p >= 60 ? '#f59e0b' : '#4f5ef7'); }
+  function leftTone(p) { return p <= 15 ? 'bad' : (p <= 40 ? 'warn' : 'ok'); }
+  async function usageUrlFromState() {
+    try {
+      var st = await fetch('/api/state', { cache: 'no-store' }).then(function (r) { return r.json(); });
+      var raw = st && st.mcpUrl;
+      if (!raw) return null;
+      var u = new URL(raw);
+      var seg = u.pathname.split('/').filter(Boolean);
+      if (!seg[1]) return null;
+      return u.origin + '/u/' + seg[1] + '/usage?token=' + encodeURIComponent(u.searchParams.get('token') || '');
+    } catch (e) { return null; }
+  }
+  function quotaSlot() {
+    var main = document.querySelector('main');
+    if (!main) return null;
+    var secA = null;
+    for (var i = 0; i < main.children.length; i++) {
+      var c = main.children[i];
+      if (c.id === 'pendingCard') { secA = c; break; }
+    }
+    return { main: main, anchor: secA };
+  }
+  function paintQuota(d) {
+    var slot = quotaSlot();
+    if (!slot || !slot.main) return;
+    injectCss();
+    var box = document.getElementById('mh-quota');
+    if (!box || !box.isConnected) {
+      box = document.createElement('div'); box.id = 'mh-quota'; box.className = 'mhq';
+      var holder = document.getElementById('relayUsage');
+      if (!holder) {
+        holder = document.createElement('div'); holder.id = 'relayUsage'; holder.className = 'mhq-holder';
+        slot.main.insertBefore(holder, slot.anchor ? slot.anchor.nextSibling : null);
+      }
+      holder.appendChild(box);
+    }
+    box.innerHTML = '<div class="mhq-head"><div><div class="mhq-title">中继用量</div><div class="mhq-sub">今日统计 · UTC</div></div><button type="button" class="mhq-refresh">刷新</button></div><div class="mhq-content" aria-live="polite"></div><div class="mhq-note">所有用户共用中继额度。统计可能延迟。</div>';
+    box.querySelector('.mhq-refresh').onclick = function () { renderQuota(true); };
+    var content = box.querySelector('.mhq-content');
+    if (!d) { content.textContent = '正在查询用量…'; content.className += ' pending'; return; }
+    if (!d.ok || (d.scope === 'public' && typeof d.remainingPercent !== 'number')) {
+      content.className += ' error';
+      content.textContent = d.reason === 'graphql_error' && /auth/i.test(d.message || '')
+        ? '统计授权失败：请检查中继的 Cloudflare API 令牌及分析权限。'
+        : d.scope === 'public' ? '中继暂未提供可用的额度数据，请联系站点管理员检查统计配置。'
+        : '暂时无法获取统计数据，请检查中继的 Cloudflare 统计配置后重试。';
+      return;
+    }
+    if (d.scope === 'public') {
+      var left = Math.max(0, Math.min(100, Math.round(d.remainingPercent)));
+      var tone = leftTone(left);
+      content.innerHTML = '<div class="mhq-bar-box"><div class="mhq-bar-head"><span class="mhq-bar-label">共享剩余额度估算</span><span class="mhq-bar-val ' + tone + '"></span></div><div class="mhq-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + left + '" aria-label="共享剩余额度"><div class="mhq-fill ' + tone + '"></div></div><div class="mhq-bar-foot"><span>全站共享 · 数据可能延迟</span><span>剩余 ' + left + '%</span></div></div>';
+      content.querySelector('.mhq-bar-val').textContent = left + '%';
+      content.querySelector('.mhq-fill').style.width = left + '%';
+      return;
+    }
+    var w = d.workers || {}, o = d.durableObjects || {};
+    function number(n) { return typeof n === 'number' && isFinite(n) ? n.toLocaleString('zh-CN') : '—'; }
+    function usedCls(p) { return p >= 90 ? 'bad' : (p >= 60 ? 'warn' : 'used-ok'); }
+    var wLim = Number(w.limit) || 100000;
+    var wPct = typeof w.requests === 'number' && isFinite(w.requests) ? pct(w.requests, wLim) : 0;
+    var oReqLim = Number(o.requestsLimit) || 100000;
+    var oReqPct = typeof o.requests === 'number' && isFinite(o.requests) ? pct(o.requests, oReqLim) : 0;
+    var oDurLim = Number(o.durationLimitGbS) || 13000;
+    var oDurPct = typeof o.durationGbS === 'number' && isFinite(o.durationGbS) ? pct(o.durationGbS, oDurLim) : 0;
+    content.innerHTML = '<div class="mhq-metrics">'
+      + '<div class="mhq-metric"><span>Worker 请求</span><strong></strong><div class="mhq-bar sm"><div class="mhq-fill ' + usedCls(wPct) + '" style="width:' + wPct.toFixed(1) + '%"></div></div><small>今日上限 ' + number(wLim) + ' · 当前 Worker</small></div>'
+      + '<div class="mhq-metric"><span>Durable Objects 请求</span><strong></strong><div class="mhq-bar sm"><div class="mhq-fill ' + usedCls(oReqPct) + '" style="width:' + oReqPct.toFixed(1) + '%"></div></div><small>今日参考 ' + number(oReqLim) + ' · 账户范围</small></div>'
+      + '<div class="mhq-metric"><span>Durable Objects 运行量</span><strong></strong><div class="mhq-bar sm"><div class="mhq-fill ' + usedCls(oDurPct) + '" style="width:' + oDurPct.toFixed(1) + '%"></div></div><small>GB-s · 上限 ' + number(oDurLim) + ' · 账户范围</small></div>'
+      + '</div>';
+    var values = content.querySelectorAll('strong'); values[0].textContent = number(w.requests); values[1].textContent = number(o.requests); values[2].textContent = number(o.durationGbS);
+  }
+  async function renderQuota(force) {
+    if (!force && quotaData && Date.now() - quotaAt < 30000) { paintQuota(quotaData); return; }
+    paintQuota(null);
+    var url = await usageUrlFromState();
+    if (!url) { paintQuota({ok:false}); return; }
+    try {
+      var response = await fetch(url, {cache:'no-store'});
+      var d = await response.json();
+      quotaData = d; quotaAt = Date.now(); paintQuota(d);
+    } catch (e) { paintQuota({ok:false}); }
+  }
+  function watchQuota() {
+    var main = document.querySelector('main');
+    if (!main || !window.MutationObserver) return;
+    var mo = new MutationObserver(function () {
+      var box = document.getElementById('mh-quota');
+      if (!box || !box.isConnected) { if (quotaData) paintQuota(quotaData); }
+    });
+    mo.observe(main, { childList: true });
+  }
+
+  /* ---------- 主流程 ---------- */
+  var started = false;
+  async function run() {
+    if (started) return;
+    started = true;
+    try {
+      var local = await getLocal();
+      var pkgRaw = await pull('package.json');
+      var remote = '';
+      if (pkgRaw) { try { remote = String(JSON.parse(pkgRaw).version || ''); } catch (e) {} }
+      if (local && remote && cmp(remote, local) > 0 && ls(LS_IGN) !== remote && ss(SS_SNOOZE) !== remote) {
+        var entries = await pullNotes();
+        showUpdate(local, remote, entries);
+        return;
+      }
+    } catch (e) {
+      started = false;
+    }
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', run);
+  setTimeout(run, 400);
+  window.addEventListener('load', function () { setTimeout(function () { started = false; run(); }, 900); });
+  setTimeout(function () { renderQuota(); }, 600);
+  window.addEventListener('load', function () { setTimeout(watchQuota, 1200); });
+  setInterval(function () { renderQuota(true); }, 60000);
+})();
+</script>
+<!-- <<< mcp-hand-local-patch:update-banner -->

@@ -1,0 +1,56 @@
+// >>> mcp-hand-local-patch:update-tool
+    if (tool === "hand_update") {
+      // 先跑一次 --check 刷新远端版本（.update-state.json 平时只在启动时更新，长跑进程会陈旧）
+      await new Promise((resolve) => {
+        let done = false;
+        const fin = () => { if (!done) { done = true; resolve(); } };
+        try {
+          const c = spawn(process.execPath, [path.join(ROOT_DIR, "updater.mjs"), "--check", "--quiet"], { cwd: ROOT_DIR, stdio: "ignore" });
+          c.on("close", fin);
+          c.on("error", fin);
+        } catch { fin(); }
+        setTimeout(fin, 15000);
+      });
+      const info = updateInfo();
+      if (!info.update_available) {
+        return { ok: true, result: { updated: false, version: VERSION, latest_version: info.latest_version, update_available: false, message: `当前 ${VERSION} 已是最新，无需更新。` } };
+      }
+      if (args.confirm !== true) {
+        return {
+          ok: true,
+          result: {
+            updated: false,
+            needs_user_confirm: true,
+            from: VERSION,
+            to: info.latest_version,
+            latest_changelog: info.latest_changelog,
+            message: `发现新版本 ${info.latest_version}（当前 ${VERSION}）。请先把更新内容告诉用户并征得同意，用户同意后再用 hand_update(confirm=true) 执行；用户拒绝就不要更新。`
+          }
+        };
+      }
+      if (updateApplying) return { ok: true, result: { updated: false, busy: true, message: "已有一次更新正在进行，请稍后用 hand_status 复查版本。" } };
+      updateApplying = true;
+      const target = info.latest_version || VERSION;
+      try {
+        const child = spawn(process.execPath, [path.join(ROOT_DIR, "updater.mjs")], { cwd: ROOT_DIR, stdio: "ignore" });
+        child.on("close", (code) => {
+          if (code === 10) { setTimeout(() => restartSelf(), 400); }
+          else { updateApplying = false; }
+        });
+        child.on("error", () => { updateApplying = false; });
+        audit({ tool, event: "update_start", from: VERSION, to: target });
+      } catch (e) {
+        updateApplying = false;
+        return { ok: false, error: "spawn_failed", message: String(e && e.message || e) };
+      }
+      return {
+        ok: true,
+        result: {
+          started: true,
+          from: VERSION,
+          to: target,
+          message: "更新已在后台开始，daemon 完成后会自动重启重连（约 20~40 秒）。之后用 hand_status 复查 version 是否已变成新版本。"
+        }
+      };
+    }
+    // <<< mcp-hand-local-patch:update-tool
